@@ -1,0 +1,107 @@
+namespace coppervein
+
+struct CoreHandler {}
+
+impl http.Handler for CoreHandler {
+    fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(mut _h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let target_off: u64 = req.head.target.off.to_u64()
+        let path_end: u64 = target_off + req.head.path_len.to_u64()
+        let path: str = try {
+            http.text(rx, target_off, path_end)?
+        } catch {
+            std.Malformed { .. } => {
+                let err_body: [u8] = "{\"error\":\"bad request path\"}"
+                http.write_bytes_response(mut tx, 400u16, "application/json", err_body, date, close)
+                return
+            }
+        }
+
+        if path == "/healthz" {
+            if req.head.method == .Get {
+                let (status, resp) = coppervein.observability.healthz_response()
+                let resp_bytes: [u8] = resp
+                http.write_bytes_response(mut tx, status, "application/json", resp_bytes, date, close)
+                return
+            }
+            let body: [u8] = "{\"error\":\"method not allowed\"}"
+            http.write_bytes_response(mut tx, 405u16, "application/json", body, date, close)
+            return
+        }
+
+        if path == "/interactions" {
+            if req.head.method == .Post {
+                let body_off: u64 = req.body.off.to_u64()
+                let body_end: u64 = body_off + req.body.len.to_u64()
+                let body_str: str = try {
+                    http.text(rx, body_off, body_end)?
+                } catch {
+                    std.Malformed { .. } => {
+                        let err_body: [u8] = "{\"error\":\"invalid utf-8 body\"}"
+                        http.write_bytes_response(mut tx, 400u16, "application/json", err_body, date, close)
+                        return
+                    }
+                }
+                let (status, resp) = coppervein.discord.handle_interaction_body(body_str)
+                let resp_bytes: [u8] = resp
+                http.write_bytes_response(mut tx, status, "application/json", resp_bytes, date, close)
+                return
+            }
+            let body: [u8] = "{\"error\":\"method not allowed\"}"
+            http.write_bytes_response(mut tx, 405u16, "application/json", body, date, close)
+            return
+        }
+
+        let not_found: [u8] = "{\"error\":\"not found\"}"
+        http.write_bytes_response(mut tx, 404u16, "application/json", not_found, date, close)
+    }
+}
+
+/// Parses the port suffix from `host:port` (e.g. `127.0.0.1:8080`), defaulting to `8080`.
+pub fn parse_bind_port(bind: str) -> u16 {
+    let bytes: [u8] = bind
+    let i: u64 = bytes.len
+    let colon: u64 = bytes.len
+    while i > 0 {
+        i = i - 1
+        if bytes[i] == ':' {
+            colon = i
+            break
+        }
+    }
+    if colon >= bytes.len || colon + 1 >= bytes.len {
+        return 8080u16
+    }
+    let port_str: str = try {
+        http.text(bytes, colon + 1, bytes.len)?
+    } catch {
+        std.Malformed { .. } => return 8080u16,
+    }
+    let parsed: u64 = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } => return 8080u16,
+        std.Overflow { .. } => return 8080u16,
+    }
+    if parsed == 0 || parsed > 65535 {
+        return 8080u16
+    }
+    parsed.to_u16()
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let bind_env: str = std.sys.Env.var("INTERNAL_BIND") ?? "127.0.0.1:8080"
+        let port: u16 = parse_bind_port(bind_env)
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, port)?
+        defer { try { std.sys.Net.close(move listener)? } catch { std.sys.IoError { .. } => () } }
+        let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer { try { std.sys.Signals.close(move signals)? } catch { std.sys.IoError { .. } => () } }
+        let handler: CoreHandler = CoreHandler {}
+        let opts: http.ServeOptions = http.ServeOptions {}
+        http.serve_on_signals_handler_plain<CoreHandler>(listener, mut handler, signals, opts)?
+    }
+}

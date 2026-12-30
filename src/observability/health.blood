@@ -1,0 +1,6 @@
+namespace coppervein.observability
+
+/// Liveness probe response for `GET /healthz`.
+pub fn healthz_response() -> (u16, str) {
+    (200u16, "{\"status\":\"ok\"}")
+}

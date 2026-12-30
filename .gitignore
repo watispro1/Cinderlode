@@ -1,0 +1,6 @@
+.superpowers/
+.blood-cache/
+target/
+coppervein
+edge-proxy/ed25519_verifier/ed25519_verifier
+*.exe

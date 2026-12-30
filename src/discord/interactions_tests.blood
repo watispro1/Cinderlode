@@ -1,0 +1,17 @@
+namespace coppervein.discord
+
+test "ping interaction returns pong type 1" {
+    let (status, body) = handle_interaction_body("{\"type\":1}")
+    assert status == 200u16
+    assert body == "{\"type\":1}"
+}
+
+test "invalid json returns 400" {
+    let (status, _body) = handle_interaction_body("{not-json")
+    assert status == 400u16
+}
+
+test "unknown interaction type returns 400" {
+    let (status, _body) = handle_interaction_body("{\"type\":99}")
+    assert status == 400u16
+}
