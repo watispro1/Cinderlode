@@ -1,0 +1,194 @@
+namespace coppervein.domain
+
+/// Dual-tier integer-only Coppervein currencies (context.md §2.1).
+/// - Shards (SHD): 1 SHD = 100 flecks (2 display decimals)
+/// - Bullion (BLN): 1 BLN = 1,000,000 micro-bars (4 display decimals)
+@derive(Copy, std.Eq, std.Show)
+pub enum Currency {
+    Shards,
+    Bullion,
+}
+
+pub fn Currency.code(c: Currency) -> str {
+    match c {
+        .Shards => "SHD",
+        .Bullion => "BLN",
+    }
+}
+
+/// Exact integer fee split where `net_minor + fee_minor == amount_minor`.
+@derive(Copy, std.Eq, std.Show)
+pub struct FeeSplit {
+    pub net_minor: i64,
+    pub fee_minor: i64,
+}
+
+/// Overflow-safe basis-point fee calculation using 128-bit widening (context.md §2.4 Rule 3).
+/// Computes `fee = floor((amount_minor * fee_bps) / 10_000)` with zero floating point.
+pub fn split_fee(amount_minor: i64, fee_bps: u32) -> FeeSplit fails { EconErr } {
+    if amount_minor < 0i64 {
+        fail EconErr.NegativeAmount
+    }
+    if fee_bps > 10_000u32 {
+        fail EconErr.FeeExceedsAmount
+    }
+    let amt_u64: u64 = amount_minor.to_u64()
+    let prod: uint.U128 = try {
+        uint.U128.from_u64(amt_u64).checked_mul(uint.U128.from_u32(fee_bps))?
+    } catch {
+        std.Overflow { .. } => fail EconErr.Overflow,
+    }
+    let (quot, _rem) = try {
+        prod.div_rem_u64(10_000u64)?
+    } catch {
+        std.DivByZero { .. } => fail EconErr.Overflow,
+    }
+    let fee_u64: u64 = try {
+        quot.to_u64_checked()?
+    } catch {
+        std.Overflow { .. } => fail EconErr.Overflow,
+    }
+    if fee_u64 > amt_u64 {
+        fail EconErr.FeeExceedsAmount
+    }
+    let fee_i64: i64 = fee_u64.to_i64()
+    FeeSplit {
+        net_minor: amount_minor - fee_i64,
+        fee_minor: fee_i64,
+    }
+}
+
+/// Checked signed 64-bit addition that returns `EconErr.Overflow` instead of trapping.
+pub fn checked_add_i64(a: i64, b: i64) -> i64 fails { EconErr } {
+    if b > 0i64 && a > std.i64.MAX - b {
+        fail EconErr.Overflow
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        fail EconErr.Overflow
+    }
+    a + b
+}
+
+/// Checked signed 64-bit subtraction that returns `EconErr.Overflow` instead of trapping.
+pub fn checked_sub_i64(a: i64, b: i64) -> i64 fails { EconErr } {
+    if b < 0i64 && a > std.i64.MAX + b {
+        fail EconErr.Overflow
+    }
+    if b > 0i64 && a < std.i64.MIN + b {
+        fail EconErr.Overflow
+    }
+    a - b
+}
+
+priv fn push_padded_u64(mut out: str, val: u64, width: u64) {
+    let digits: str = ""
+    digits.push_u64(val)
+    let pad: u64 = if digits.len() < width { width - digits.len() } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        out.push("0")
+        i = i + 1u64
+    }
+    out.push(digits)
+}
+
+/// Formats integer minor units as human-readable currency string using integer math only.
+/// - `Shards`: `1250` -> `"12.50 SHD"`
+/// - `Bullion`: `1_000_000` -> `"1.0000 BLN"` (4 display decimal places, truncated toward zero)
+pub fn format_minor(currency: Currency, minor: i64) -> str {
+    let out: str = ""
+    let mag: u64 = if minor < 0i64 {
+        out.push("-")
+        if minor == std.i64.MIN {
+            9_223_372_036_854_775_808u64
+        } else {
+            (-minor).to_u64()
+        }
+    } else {
+        minor.to_u64()
+    }
+    match currency {
+        .Shards => {
+            let whole: u64 = mag / 100u64
+            let frac: u64 = mag % 100u64
+            out.push_u64(whole)
+            out.push(".")
+            push_padded_u64(mut out, frac, 2u64)
+            out.push(" SHD")
+        },
+        .Bullion => {
+            let whole: u64 = mag / 1_000_000u64
+            let frac4: u64 = (mag % 1_000_000u64) / 100u64
+            out.push_u64(whole)
+            out.push(".")
+            push_padded_u64(mut out, frac4, 4u64)
+            out.push(" BLN")
+        },
+    }
+    out
+}
+
+/// Adds a signed `i64` into separate 128-bit positive and negative magnitude buckets
+/// so arbitrary-length supply audits never overflow intermediate `i64` sums.
+pub fn accum_signed_u128(pos: uint.U128, neg: uint.U128, val: i64) -> (uint.U128, uint.U128) fails { EconErr } {
+    if val >= 0i64 {
+        let next_pos: uint.U128 = try {
+            pos.checked_add(uint.U128.from_u64(val.to_u64()))?
+        } catch {
+            std.Overflow { .. } => fail EconErr.Overflow,
+        }
+        return (next_pos, neg)
+    }
+    let mag: u64 = if val == std.i64.MIN {
+        9_223_372_036_854_775_808u64
+    } else {
+        (-val).to_u64()
+    }
+    let next_neg: uint.U128 = try {
+        neg.checked_add(uint.U128.from_u64(mag))?
+    } catch {
+        std.Overflow { .. } => fail EconErr.Overflow,
+    }
+    (pos, next_neg)
+}
+
+/// Computes `pos - neg` as a checked `i64` (`0` whenever `pos == neg`).
+pub fn signed_diff_u128(pos: uint.U128, neg: uint.U128) -> i64 fails { EconErr } {
+    if pos == neg {
+        return 0i64
+    }
+    if pos.gt(neg) {
+        let diff: uint.U128 = try {
+            pos.checked_sub(neg)?
+        } catch {
+            std.Overflow { .. } => fail EconErr.Overflow,
+        }
+        let d_u64: u64 = try {
+            diff.to_u64_checked()?
+        } catch {
+            std.Overflow { .. } => fail EconErr.Overflow,
+        }
+        if d_u64 > std.i64.MAX.to_u64() {
+            fail EconErr.Overflow
+        }
+        return d_u64.to_i64()
+    }
+    let diff: uint.U128 = try {
+        neg.checked_sub(pos)?
+    } catch {
+        std.Overflow { .. } => fail EconErr.Overflow,
+    }
+    let d_u64: u64 = try {
+        diff.to_u64_checked()?
+    } catch {
+        std.Overflow { .. } => fail EconErr.Overflow,
+    }
+    if d_u64 == 9_223_372_036_854_775_808u64 {
+        return std.i64.MIN
+    }
+    if d_u64 > std.i64.MAX.to_u64() {
+        fail EconErr.Overflow
+    }
+    -(d_u64.to_i64())
+}
+

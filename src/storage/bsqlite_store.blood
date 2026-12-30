@@ -1,0 +1,591 @@
+namespace coppervein.storage
+
+priv struct SqlPendingLeg {
+    guild_id: str,
+    leg: coppervein.domain.LedgerLeg,
+    actor_user_id: Option<str>,
+    ts_ms: i64,
+}
+
+priv struct SqlState {
+    db: bsqlite.Database,
+    active_tx: Option<str>,
+    pending: Vec<SqlPendingLeg>,
+}
+
+priv enum SqlCommitOutcome {
+    Ok,
+    Econ(coppervein.domain.EconErr),
+    Store(coppervein.domain.StoreErr),
+}
+
+priv fn sql_safe_shortfall_i64(final_bal: i64) -> i64 {
+    if final_bal == std.i64.MIN {
+        std.i64.MAX
+    } else {
+        -final_bal
+    }
+}
+
+priv fn bsqlite_store_open(path: str) -> std.sync.Shared<std.sync.Mutex<SqlState>>
+    needs { std.sys.Fs }
+    fails { coppervein.domain.StoreErr }
+{
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        e => fail coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) },
+    }
+    let mig_res: Result<(), coppervein.domain.StoreErr> = try {
+        migrate_bsqlite(mut db)?
+    }
+    if mig_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    std.sync.Shared.new_mutex<SqlState>(SqlState {
+        db: move db,
+        active_tx: .None,
+        pending: [],
+    })
+}
+
+priv fn bsqlite_store_close(move s: std.sync.Shared<std.sync.Mutex<SqlState>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with<std.sync.Mutex<SqlState>>(move s, |move m: std.sync.Mutex<SqlState>| {
+        let st: SqlState = std.sync.Mutex.into_inner<SqlState>(move m)
+        bsqlite.Database.close(move st.db)
+    })
+}
+
+priv fn opt_text(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Text(b) => try {
+            .Some(std.bytes.to_str(b.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// SQLite WAL-mode `LedgerStore` layer backed by Blood's `bsqlite` package.
+/// Holds a real SQLite `BEGIN IMMEDIATE` transaction across `begin` -> `commit`/`rollback`.
+pub layer BsqliteStore(move path: str): coppervein.effects.LedgerStore
+    needs { std.sys.Fs }
+    fails { coppervein.domain.StoreErr }
+{
+    let state: std.sync.Shared<std.sync.Mutex<SqlState>> = bsqlite_store_open(path)?
+    defer bsqlite_store_close(move state)
+
+    fn ensure_account(
+        guild_id: str,
+        account_id: str,
+        owner_user_id: Option<str>,
+        kind: coppervein.domain.AccountKind,
+        currency: coppervein.domain.Currency,
+        ts_ms: i64,
+    ) -> () fails { coppervein.domain.StoreErr } {
+        let res: Result<(), coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<SqlState, Result<(), coppervein.domain.StoreErr>>(state, |mut st: SqlState| -> Result<(), coppervein.domain.StoreErr> {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(guild_id),
+                opt_text(owner_user_id),
+                bsqlite.OwnedVal.text(kind.code()),
+                bsqlite.OwnedVal.text(currency.code()),
+                bsqlite.OwnedVal.Int(ts_ms),
+            ]
+            try {
+                let _ = st.db.exec_params(
+                    "INSERT OR IGNORE INTO accounts (account_id, guild_id, owner_user_id, account_kind, currency_code, balance_minor, is_frozen, updated_at_ms) VALUES (?, ?, ?, ?, ?, 0, 0, ?);",
+                    params.view_of(),
+                )?
+                .Ok(())
+            } catch {
+                e => .Err(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+            }
+        })
+        if res is .Err(e) { fail e }
+    }
+
+    fn set_frozen(account_id: str, frozen: bool, ts_ms: i64) -> () fails { coppervein.domain.StoreErr } {
+        let res: Result<(), coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<SqlState, Result<(), coppervein.domain.StoreErr>>(state, |mut st: SqlState| -> Result<(), coppervein.domain.StoreErr> {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.bool(frozen),
+                bsqlite.OwnedVal.Int(ts_ms),
+                bsqlite.OwnedVal.text(account_id),
+            ]
+            try {
+                let changed: i64 = st.db.exec_params(
+                    "UPDATE accounts SET is_frozen = ?, updated_at_ms = ? WHERE account_id = ?;",
+                    params.view_of(),
+                )?
+                if changed == 0i64 {
+                    return .Err(coppervein.domain.StoreErr.AccountNotFound { account_id: account_id.clone() })
+                }
+                .Ok(())
+            } catch {
+                e => .Err(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+            }
+        })
+        if res is .Err(e) { fail e }
+    }
+
+    fn is_frozen(account_id: str) -> bool fails { coppervein.domain.StoreErr } {
+        let res: Result<bool, coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<SqlState, Result<bool, coppervein.domain.StoreErr>>(state, |mut st: SqlState| -> Result<bool, coppervein.domain.StoreErr> {
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(account_id)]
+            try {
+                let rs: bsqlite.RowSet = st.db.query_params(
+                    "SELECT is_frozen FROM accounts WHERE account_id = ?;",
+                    params.view_of(),
+                )?
+                if rs.len() == 0u64 {
+                    return .Err(coppervein.domain.StoreErr.AccountNotFound { account_id: account_id.clone() })
+                }
+                let .Some(flag) = cell_i64(rs, 0u64, 0u64) else {
+                    return .Err(coppervein.domain.StoreErr.DbError { message: "corrupt is_frozen column" })
+                }
+                .Ok(flag != 0i64)
+            } catch {
+                e => .Err(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+            }
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn balance(account_id: str) -> i64 fails { coppervein.domain.StoreErr } {
+        let res: Result<i64, coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<SqlState, Result<i64, coppervein.domain.StoreErr>>(state, |mut st: SqlState| -> Result<i64, coppervein.domain.StoreErr> {
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(account_id)]
+            try {
+                let rs: bsqlite.RowSet = st.db.query_params(
+                    "SELECT balance_minor FROM accounts WHERE account_id = ?;",
+                    params.view_of(),
+                )?
+                if rs.len() == 0u64 {
+                    return .Err(coppervein.domain.StoreErr.AccountNotFound { account_id: account_id.clone() })
+                }
+                let .Some(bal) = cell_i64(rs, 0u64, 0u64) else {
+                    return .Err(coppervein.domain.StoreErr.DbError { message: "corrupt balance_minor column" })
+                }
+                .Ok(bal)
+            } catch {
+                e => .Err(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+            }
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn has_idempotency_key(idem_key: str) -> bool fails { coppervein.domain.StoreErr } {
+        let res: Result<bool, coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<SqlState, Result<bool, coppervein.domain.StoreErr>>(state, |mut st: SqlState| -> Result<bool, coppervein.domain.StoreErr> {
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(idem_key)]
+            try {
+                let rs: bsqlite.RowSet = st.db.query_params(
+                    "SELECT idempotency_key FROM idempotency_keys WHERE idempotency_key = ?;",
+                    params.view_of(),
+                )?
+                .Ok(rs.len() > 0u64)
+            } catch {
+                e => .Err(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+            }
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn begin(tx_id: str, idem_key: str) -> TxGuard fails { coppervein.domain.StoreErr } {
+        let res: Result<(), coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<SqlState, Result<(), coppervein.domain.StoreErr>>(state, |mut st: SqlState| -> Result<(), coppervein.domain.StoreErr> {
+            if st.active_tx is .Some(_) {
+                return .Err(coppervein.domain.StoreErr.TxAlreadyActive)
+            }
+            let begin_err: Option<coppervein.domain.StoreErr> = try {
+                let _ = st.db.exec("BEGIN IMMEDIATE;")?
+                .None
+            } catch {
+                e => .Some(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+            }
+            if begin_err is .Some(e) {
+                return .Err(e)
+            }
+
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(idem_key)]
+            let dup: bool = try {
+                let rs: bsqlite.RowSet = st.db.query_params(
+                    "SELECT idempotency_key FROM idempotency_keys WHERE idempotency_key = ?;",
+                    params.view_of(),
+                )?
+                rs.len() > 0u64
+            } catch {
+                e => {
+                    try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                    return .Err(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) })
+                },
+            }
+            if dup {
+                try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                return .Err(coppervein.domain.StoreErr.DuplicateIdempotencyKey { key: idem_key.clone() })
+            }
+            st.active_tx = .Some(tx_id.clone())
+            st.pending.clear()
+            .Ok(())
+        })
+        match res {
+            .Ok(_) => TxGuard.new(tx_id, idem_key),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn append_leg(
+        mut tx: TxGuard,
+        guild_id: str,
+        leg: coppervein.domain.LedgerLeg,
+        actor_user_id: Option<str>,
+        ts_ms: i64,
+    ) -> () fails { coppervein.domain.EconErr, coppervein.domain.StoreErr } {
+        let tx_id: str = tx.tx_id()
+        let res: Result<(), coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<SqlState, Result<(), coppervein.domain.StoreErr>>(state, |mut st: SqlState| -> Result<(), coppervein.domain.StoreErr> {
+            let .Some(cur) = st.active_tx else {
+                return .Err(coppervein.domain.StoreErr.TxNotActive)
+            }
+            if cur != tx_id {
+                return .Err(coppervein.domain.StoreErr.TxNotActive)
+            }
+            st.pending.push(SqlPendingLeg {
+                guild_id: guild_id.clone(),
+                leg: leg.clone(),
+                actor_user_id: actor_user_id.clone(),
+                ts_ms: ts_ms,
+            })
+            .Ok(())
+        })
+        if res is .Err(e) { fail e }
+    }
+
+    fn commit(move tx: TxGuard) -> () fails { coppervein.domain.EconErr, coppervein.domain.StoreErr } {
+        let tx_id: str = tx.tx_id()
+        let idem_key: str = tx.idempotency_key()
+        TxGuard.consume(move tx)
+
+        let outcome: SqlCommitOutcome = std.sync.Shared.with_mutex<SqlState, SqlCommitOutcome>(state, |mut st: SqlState| -> SqlCommitOutcome {
+            let .Some(cur) = st.active_tx else {
+                return SqlCommitOutcome.Store(coppervein.domain.StoreErr.TxNotActive)
+            }
+            if cur != tx_id {
+                return SqlCommitOutcome.Store(coppervein.domain.StoreErr.TxNotActive)
+            }
+
+            let legs: Vec<coppervein.domain.LedgerLeg> = []
+            let i: u64 = 0u64
+            while i < st.pending.len() {
+                legs.push(st.pending[i].leg.clone())
+                i = i + 1u64
+            }
+
+            let val_res: Result<(), coppervein.domain.EconErr> = try {
+                coppervein.domain.validate_legs(legs.view_of())?
+            }
+            if val_res is .Err(e) {
+                try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                st.active_tx = .None
+                st.pending.clear()
+                return SqlCommitOutcome.Econ(e)
+            }
+
+            let batch_guild: str = st.pending[0u64].guild_id.clone()
+            let staged: std.Map<str, i64> = std.Map.new<str, i64>()
+            let kinds: std.Map<str, str> = std.Map.new<str, str>()
+            let orig_bals: std.Map<str, i64> = std.Map.new<str, i64>()
+            let acct_guilds: std.Map<str, str> = std.Map.new<str, str>()
+            let acct_currs: std.Map<str, str> = std.Map.new<str, str>()
+            let acct_frozen: std.Map<str, bool> = std.Map.new<str, bool>()
+
+            let j: u64 = 0u64
+            while j < st.pending.len() {
+                let p_guild: str = st.pending[j].guild_id.clone()
+                let acct_id: str = st.pending[j].leg.account_id.clone()
+                let leg_curr_code: str = st.pending[j].leg.currency.code()
+                let delta: i64 = st.pending[j].leg.amount_minor
+
+                if !orig_bals.contains(acct_id) {
+                    let q_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(acct_id)]
+                    let rs_res: Result<bsqlite.RowSet, coppervein.domain.StoreErr> = try {
+                        .Ok(st.db.query_params(
+                            "SELECT guild_id, account_kind, currency_code, balance_minor, is_frozen FROM accounts WHERE account_id = ?;",
+                            q_params.view_of(),
+                        )?)
+                    } catch {
+                        e => .Err(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+                    }
+                    let rs: bsqlite.RowSet = match rs_res {
+                        .Ok(r) => r,
+                        .Err(e) => {
+                            try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                            st.active_tx = .None
+                            st.pending.clear()
+                            return SqlCommitOutcome.Store(e)
+                        },
+                    }
+                    if rs.len() == 0u64 {
+                        try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                        st.active_tx = .None
+                        st.pending.clear()
+                        return SqlCommitOutcome.Store(coppervein.domain.StoreErr.AccountNotFound { account_id: acct_id })
+                    }
+                    let g_str: str = cell_text(rs, 0u64, 0u64) ?? ""
+                    let kind_str: str = cell_text(rs, 0u64, 1u64) ?? ""
+                    let curr_str: str = cell_text(rs, 0u64, 2u64) ?? ""
+                    let bal: i64 = cell_i64(rs, 0u64, 3u64) ?? 0i64
+                    let frz_i: i64 = cell_i64(rs, 0u64, 4u64) ?? 1i64
+                    acct_guilds.insert(acct_id.clone(), g_str)
+                    kinds.insert(acct_id.clone(), kind_str)
+                    acct_currs.insert(acct_id.clone(), curr_str)
+                    orig_bals.insert(acct_id.clone(), bal)
+                    staged.insert(acct_id.clone(), bal)
+                    acct_frozen.insert(acct_id.clone(), frz_i != 0i64)
+                }
+
+                let a_guild: str = acct_guilds.get(acct_id) ?? ""
+                if p_guild != batch_guild || a_guild != batch_guild {
+                    let got_g: str = if a_guild != batch_guild { a_guild } else { p_guild }
+                    try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return SqlCommitOutcome.Econ(coppervein.domain.EconErr.GuildMismatch {
+                        account_id: acct_id,
+                        expected: batch_guild,
+                        got: got_g,
+                    })
+                }
+
+                let a_curr: str = acct_currs.get(acct_id) ?? ""
+                if a_curr != leg_curr_code {
+                    try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return SqlCommitOutcome.Econ(coppervein.domain.EconErr.CurrencyMismatch {
+                        account_id: acct_id,
+                        expected: a_curr,
+                        got: leg_curr_code,
+                    })
+                }
+
+                let is_frz: bool = acct_frozen.get(acct_id) ?? true
+                if is_frz {
+                    try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return SqlCommitOutcome.Econ(coppervein.domain.EconErr.AccountFrozen { account_id: acct_id })
+                }
+
+                let cur_bal: i64 = staged.get(acct_id) ?? 0i64
+                let next_res: Result<i64, coppervein.domain.EconErr> = try {
+                    coppervein.domain.checked_add_i64(cur_bal, delta)?
+                }
+                let next_bal: i64 = match next_res {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                        st.active_tx = .None
+                        st.pending.clear()
+                        return SqlCommitOutcome.Econ(e)
+                    },
+                }
+                staged.insert(acct_id, next_bal)
+                j = j + 1u64
+            }
+
+            let k: u64 = 0u64
+            while k < st.pending.len() {
+                let acct_id: str = st.pending[k].leg.account_id.clone()
+                let kind_str: str = kinds.get(acct_id) ?? ""
+                let final_bal: i64 = staged.get(acct_id) ?? 0i64
+                if kind_str != "system_mint" && final_bal < 0i64 {
+                    let avail: i64 = orig_bals.get(acct_id) ?? 0i64
+                    try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return SqlCommitOutcome.Econ(coppervein.domain.EconErr.InsufficientFunds {
+                        available: avail,
+                        required: sql_safe_shortfall_i64(final_bal),
+                    })
+                }
+                k = k + 1u64
+            }
+
+            let m: u64 = 0u64
+            while m < st.pending.len() {
+                let acct_id: str = st.pending[m].leg.account_id.clone()
+                let p_ts: i64 = st.pending[m].ts_ms
+                let new_bal: i64 = staged.get(acct_id) ?? 0i64
+
+                let upd_params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.Int(new_bal),
+                    bsqlite.OwnedVal.Int(p_ts),
+                    bsqlite.OwnedVal.text(acct_id),
+                ]
+                let upd_err: Option<coppervein.domain.StoreErr> = try {
+                    let _ = st.db.exec_params(
+                        "UPDATE accounts SET balance_minor = ?, updated_at_ms = ? WHERE account_id = ?;",
+                        upd_params.view_of(),
+                    )?
+                    .None
+                } catch {
+                    e => .Some(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+                }
+                if upd_err is .Some(e) {
+                    try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return SqlCommitOutcome.Store(e)
+                }
+
+                // Deterministic restart-safe entry_id derived from tx_id + leg index
+                let entry_id: str = "${tx_id}-${m}"
+                let ins_params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(entry_id),
+                    bsqlite.OwnedVal.text(tx_id),
+                    bsqlite.OwnedVal.text(st.pending[m].guild_id),
+                    bsqlite.OwnedVal.text(acct_id),
+                    bsqlite.OwnedVal.text(st.pending[m].leg.currency.code()),
+                    bsqlite.OwnedVal.Int(st.pending[m].leg.amount_minor),
+                    bsqlite.OwnedVal.text(st.pending[m].leg.reason_code),
+                    opt_text(st.pending[m].actor_user_id.clone()),
+                    bsqlite.OwnedVal.text(idem_key),
+                    bsqlite.OwnedVal.Int(p_ts),
+                ]
+                let ins_err: Option<coppervein.domain.StoreErr> = try {
+                    let _ = st.db.exec_params(
+                        "INSERT INTO ledger_entries (entry_id, tx_id, guild_id, account_id, currency_code, amount_minor, reason_code, actor_user_id, idempotency_key, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                        ins_params.view_of(),
+                    )?
+                    .None
+                } catch {
+                    e => .Some(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+                }
+                if ins_err is .Some(e) {
+                    try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return SqlCommitOutcome.Store(e)
+                }
+                m = m + 1u64
+            }
+
+            let first_ts: i64 = st.pending[0u64].ts_ms
+            let idem_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(idem_key),
+                bsqlite.OwnedVal.text(batch_guild),
+                bsqlite.OwnedVal.text("ledger_tx"),
+                bsqlite.OwnedVal.text("completed"),
+                bsqlite.OwnedVal.Int(first_ts),
+                bsqlite.OwnedVal.Int(first_ts + 86_400_000i64),
+            ]
+            let idem_err: Option<coppervein.domain.StoreErr> = try {
+                let _ = st.db.exec_params(
+                    "INSERT INTO idempotency_keys (idempotency_key, guild_id, command_name, status, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?);",
+                    idem_params.view_of(),
+                )?
+                let _ = st.db.exec("COMMIT;")?
+                .None
+            } catch {
+                e => .Some(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+            }
+            if idem_err is .Some(e) {
+                try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                st.active_tx = .None
+                st.pending.clear()
+                return SqlCommitOutcome.Store(e)
+            }
+
+            st.active_tx = .None
+            st.pending.clear()
+            SqlCommitOutcome.Ok
+        })
+
+        match outcome {
+            .Ok => (),
+            .Econ(e) => fail e,
+            .Store(e) => fail e,
+        }
+    }
+
+    fn rollback(move tx: TxGuard) -> () {
+        let tx_id: str = tx.tx_id()
+        TxGuard.consume(move tx)
+        std.sync.Shared.with_mutex<SqlState, ()>(state, |mut st: SqlState| -> () {
+            if st.active_tx is .Some(cur) {
+                if cur == tx_id {
+                    try { let _ = st.db.exec("ROLLBACK;")? } catch { _ => () }
+                    st.active_tx = .None
+                    st.pending.clear()
+                }
+            }
+        })
+    }
+
+    fn audit_supply(guild_id: str, currency: coppervein.domain.Currency) -> i64 fails { coppervein.domain.StoreErr } {
+        let res: Result<i64, coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<SqlState, Result<i64, coppervein.domain.StoreErr>>(state, |mut st: SqlState| -> Result<i64, coppervein.domain.StoreErr> {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(guild_id),
+                bsqlite.OwnedVal.text(currency.code()),
+            ]
+            let rs: bsqlite.RowSet = try {
+                st.db.query_params(
+                    "SELECT amount_minor FROM ledger_entries WHERE guild_id = ? AND currency_code = ?;",
+                    params.view_of(),
+                )?
+            } catch {
+                e => return .Err(coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) }),
+            }
+            let pos: uint.U128 = uint.U128.from_u64(0u64)
+            let neg: uint.U128 = uint.U128.from_u64(0u64)
+            let i: u64 = 0u64
+            while i < rs.len() {
+                let .Some(amt) = cell_i64(rs, i, 0u64) else {
+                    return .Err(coppervein.domain.StoreErr.DbError { message: "corrupt ledger amount_minor" })
+                }
+                let acc_res: Result<(uint.U128, uint.U128), coppervein.domain.EconErr> = try {
+                    coppervein.domain.accum_signed_u128(pos, neg, amt)?
+                }
+                match acc_res {
+                    .Ok((np, nn)) => { pos = np; neg = nn },
+                    .Err(_) => return .Err(coppervein.domain.StoreErr.DbError { message: "audit_supply overflow" }),
+                }
+                i = i + 1u64
+            }
+            let diff_res: Result<i64, coppervein.domain.EconErr> = try {
+                coppervein.domain.signed_diff_u128(pos, neg)?
+            }
+            match diff_res {
+                .Ok(v) => .Ok(v),
+                .Err(_) => .Err(coppervein.domain.StoreErr.DbError { message: "audit_supply diff overflow" }),
+            }
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}

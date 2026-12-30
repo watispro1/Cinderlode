@@ -1,0 +1,29 @@
+namespace coppervein.storage
+
+/// Linear transaction guard: MUST be consumed exactly once by `LedgerStore.commit(move tx)`
+/// or `LedgerStore.rollback(move tx)`. Fields are private so callers cannot tamper with
+/// `tx_id` or `idempotency_key` between `begin` and `commit`.
+pub linear struct TxGuard {
+    priv tx_id: str,
+    priv idempotency_key: str,
+}
+
+pub fn TxGuard.new(tx_id: str, idempotency_key: str) -> TxGuard {
+    TxGuard {
+        tx_id: tx_id.clone(),
+        idempotency_key: idempotency_key.clone(),
+    }
+}
+
+pub fn TxGuard.tx_id(tx: TxGuard) -> str {
+    tx.tx_id.clone()
+}
+
+pub fn TxGuard.idempotency_key(tx: TxGuard) -> str {
+    tx.idempotency_key.clone()
+}
+
+/// Consumes a linear `TxGuard` after the store has finished committing or rolling back.
+pub fn TxGuard.consume(move tx: TxGuard) {
+    let TxGuard { tx_id: _, idempotency_key: _ } = move tx
+}

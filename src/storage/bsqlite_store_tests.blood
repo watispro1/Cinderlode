@@ -1,0 +1,179 @@
+namespace coppervein.storage
+
+test "bsqlite migrations are idempotent and create all context.md tables" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cv-mig-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let db_path: str = dir.join("coppervein.db")?
+
+        let db: bsqlite.Database = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        migrate_bsqlite(mut db)?
+        // Idempotent second run
+        migrate_bsqlite(mut db)?
+
+        let expected: Vec<str> = [
+            "schema_migrations",
+            "accounts",
+            "ledger_entries",
+            "inventories",
+            "market_orders",
+            "jobs_and_streaks",
+            "guilds",
+            "syndicate_members",
+            "guild_config",
+            "audit_log",
+            "idempotency_keys",
+        ]
+        let i: u64 = 0u64
+        while i < expected.len() {
+            let name: str = expected[i].clone()
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+            let rs: bsqlite.RowSet = db.query_params(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                params.view_of(),
+            )?
+            assert rs.len() == 1u64
+            i = i + 1u64
+        }
+    }
+}
+
+test "bsqlite store persists double-entry transfers, rejects frozen/replay, and rolls back on error" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cv-store-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let db_path: str = dir.join("ledger.db")?
+
+        provide { BsqliteStore(move db_path.clone()), std.sys.Clock.Fixed } {
+            coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:system:faucet_mint", .None, .SystemMint, .Shards, 0i64)?
+            coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:system:sink_burn", .None, .SystemSink, .Shards, 0i64)?
+            coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:a:wallet", .Some("a"), .Wallet, .Shards, 0i64)?
+            coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:b:wallet", .Some("b"), .Wallet, .Shards, 0i64)?
+
+            coppervein.domain.mint_atomic("g:1", "g:1:system:faucet_mint", "g:1:u:a:wallet", .Shards, 10_000i64, "seed", .Some("a"), "mint-sql-1")?
+            let split = coppervein.domain.transfer_atomic(
+                "g:1", "g:1:u:a:wallet", "g:1:u:b:wallet", "g:1:system:sink_burn",
+                .Shards, 2_000i64, 250u32, .Some("a"), "tx-sql-1",
+            )?
+            assert split.fee_minor == 50i64
+            assert split.net_minor == 1_950i64
+
+            // Duplicate idempotency key replay must not double-debit
+            let _replay = coppervein.domain.transfer_atomic(
+                "g:1", "g:1:u:a:wallet", "g:1:u:b:wallet", "g:1:system:sink_burn",
+                .Shards, 2_000i64, 250u32, .Some("a"), "tx-sql-1",
+            )?
+            assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 8_000i64
+            assert coppervein.effects.LedgerStore.balance("g:1:u:b:wallet")? == 1_950i64
+            assert coppervein.effects.LedgerStore.balance("g:1:system:sink_burn")? == 50i64
+            assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+
+            // Frozen account must fail without changing balances
+            coppervein.effects.LedgerStore.set_frozen("g:1:u:b:wallet", true, 1i64)?
+            let frozen_err: bool = try {
+                let _ = coppervein.domain.transfer_atomic(
+                    "g:1", "g:1:u:a:wallet", "g:1:u:b:wallet", "g:1:system:sink_burn",
+                    .Shards, 500i64, 100u32, .Some("a"), "tx-sql-frozen",
+                )?
+                false
+            } catch {
+                coppervein.domain.EconErr.AccountFrozen { .. } => true,
+                _ => false,
+            }
+            assert frozen_err
+            assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 8_000i64
+
+            // Unbalanced manual batch must fail & roll back cleanly (zero partial rows)
+            let tx: TxGuard = {
+                let t: TxGuard = coppervein.effects.LedgerStore.begin("tx-unbal", "idem-unbal")?
+                errdefer coppervein.effects.LedgerStore.rollback(move t)
+                coppervein.effects.LedgerStore.append_leg(
+                    mut t,
+                    "g:1",
+                    coppervein.domain.LedgerLeg {
+                        account_id: "g:1:u:a:wallet",
+                        currency: .Shards,
+                        amount_minor: -100i64,
+                        reason_code: "bad_debit",
+                    },
+                    .Some("a"),
+                    2i64,
+                )?
+                move t
+            }
+            let unbal_err: bool = try {
+                coppervein.effects.LedgerStore.commit(move tx)?
+                false
+            } catch {
+                coppervein.domain.EconErr.EmptyBatch => true,
+                _ => false,
+            }
+            assert unbal_err
+            assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 8_000i64
+            assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+        }
+
+        // Reopen DB from disk and verify balances, supply conservation, and WAL mode persisted
+        provide { BsqliteStore(move db_path.clone()), std.sys.Clock.Fixed } {
+            assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 8_000i64
+            assert coppervein.effects.LedgerStore.balance("g:1:u:b:wallet")? == 1_950i64
+            assert coppervein.effects.LedgerStore.balance("g:1:system:sink_burn")? == 50i64
+            assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+
+            // Currency mismatch must fail CurrencyMismatch and roll back
+            coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:a:bln", .Some("a"), .Wallet, .Bullion, 0i64)?
+            let cur_err: bool = try {
+                let _ = coppervein.domain.transfer_atomic(
+                    "g:1", "g:1:u:a:wallet", "g:1:u:a:bln", "g:1:system:sink_burn",
+                    .Shards, 100i64, 0u32, .Some("a"), "tx-sql-cur-mis",
+                )?
+                false
+            } catch {
+                coppervein.domain.EconErr.CurrencyMismatch { .. } => true,
+                _ => false,
+            }
+            assert cur_err
+            assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 8_000i64
+
+            // 2-leg unbalanced batch must fail UnbalancedBatch and leave zero partial rows
+            let tx2: TxGuard = {
+                let t: TxGuard = coppervein.effects.LedgerStore.begin("tx-unbal-2", "idem-unbal-2")?
+                errdefer coppervein.effects.LedgerStore.rollback(move t)
+                coppervein.effects.LedgerStore.append_leg(
+                    mut t, "g:1",
+                    coppervein.domain.LedgerLeg { account_id: "g:1:u:a:wallet", currency: .Shards, amount_minor: -200i64, reason_code: "d" },
+                    .Some("a"), 3i64,
+                )?
+                coppervein.effects.LedgerStore.append_leg(
+                    mut t, "g:1",
+                    coppervein.domain.LedgerLeg { account_id: "g:1:system:sink_burn", currency: .Shards, amount_minor: 199i64, reason_code: "c" },
+                    .Some("a"), 3i64,
+                )?
+                move t
+            }
+            let unbal2: bool = try {
+                coppervein.effects.LedgerStore.commit(move tx2)?
+                false
+            } catch {
+                coppervein.domain.EconErr.UnbalancedBatch { .. } => true,
+                _ => false,
+            }
+            assert unbal2
+            assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 8_000i64
+            assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+        }
+
+        // Verify PRAGMA journal_mode == 'wal'
+        let check_db: bsqlite.Database = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move check_db)
+        let wal_rs: bsqlite.RowSet = check_db.query("PRAGMA journal_mode;")?
+        assert wal_rs.len() == 1u64
+        let mode: str = match wal_rs.cell(0u64, 0u64) {
+            .Some(.Text(b)) => std.bytes.to_str(b.view_of()) ?? "",
+            _ => "",
+        }
+        assert mode == "wal"
+    }
+}

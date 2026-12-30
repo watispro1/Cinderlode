@@ -1,0 +1,93 @@
+namespace coppervein.domain
+
+test "currency split_fee computes exact floor bps" {
+    let s1 = split_fee(10_000i64, 250u32)?
+    assert s1.fee_minor == 250i64
+    assert s1.net_minor == 9_750i64
+
+    let s2 = split_fee(101i64, 50u32)?
+    assert s2.fee_minor == 0i64
+    assert s2.net_minor == 101i64
+
+    let s3 = split_fee(5_000i64, 0u32)?
+    assert s3.fee_minor == 0i64
+    assert s3.net_minor == 5_000i64
+
+    let s4 = split_fee(5_000i64, 10_000u32)?
+    assert s4.fee_minor == 5_000i64
+    assert s4.net_minor == 0i64
+}
+
+test "currency split_fee handles i64 max without overflow" {
+    let max_val: i64 = std.i64.MAX
+    let split = split_fee(max_val, 9_999u32)?
+    assert split.fee_minor >= 0i64
+    assert split.net_minor >= 0i64
+    assert split.fee_minor <= max_val
+    assert split.net_minor + split.fee_minor == max_val
+}
+
+test "currency split_fee rejects negative amount and excessive bps" {
+    let neg_rejected: bool = try {
+        let _ = split_fee(-1i64, 100u32)?
+        false
+    } catch {
+        EconErr.NegativeAmount => true,
+        _ => false,
+    }
+    assert neg_rejected
+
+    let bps_rejected: bool = try {
+        let _ = split_fee(1_000i64, 10_001u32)?
+        false
+    } catch {
+        EconErr.FeeExceedsAmount => true,
+        _ => false,
+    }
+    assert bps_rejected
+}
+
+test "currency checked_add_i64 and checked_sub_i64 detect overflow" {
+    assert checked_add_i64(100i64, 50i64)? == 150i64
+    assert checked_add_i64(100i64, -150i64)? == -50i64
+    assert checked_sub_i64(100i64, 150i64)? == -50i64
+
+    let add_ov: bool = try {
+        let _ = checked_add_i64(std.i64.MAX, 1i64)?
+        false
+    } catch {
+        EconErr.Overflow => true,
+        _ => false,
+    }
+    assert add_ov
+
+    let add_neg_ov: bool = try {
+        let _ = checked_add_i64(std.i64.MIN, -1i64)?
+        false
+    } catch {
+        EconErr.Overflow => true,
+        _ => false,
+    }
+    assert add_neg_ov
+
+    let sub_ov: bool = try {
+        let _ = checked_sub_i64(std.i64.MIN, 1i64)?
+        false
+    } catch {
+        EconErr.Overflow => true,
+        _ => false,
+    }
+    assert sub_ov
+}
+
+test "currency format_minor formats SHD and BLN cleanly" {
+    assert Currency.code(.Shards) == "SHD"
+    assert Currency.code(.Bullion) == "BLN"
+    assert format_minor(.Shards, 0i64) == "0.00 SHD"
+    assert format_minor(.Shards, 5i64) == "0.05 SHD"
+    assert format_minor(.Shards, 1_250i64) == "12.50 SHD"
+    assert format_minor(.Shards, -1_250i64) == "-12.50 SHD"
+    assert format_minor(.Bullion, 0i64) == "0.0000 BLN"
+    assert format_minor(.Bullion, 1_000_000i64) == "1.0000 BLN"
+    assert format_minor(.Bullion, 1_234_567i64) == "1.2345 BLN"
+}
