@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  phase0-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18
+          sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100
+
+      - name: Install Blood v0.0.25 (SHA-256 verified)
+        run: |
+          VERSION="$(cat .blood-version)"
+          mkdir -p "$HOME/.local/blood-${VERSION}" "$HOME/.local/bin" /tmp/blood-dl
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${VERSION}/blood-${VERSION}-linux-x86_64.tar.gz" -o "/tmp/blood-dl/blood-${VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${VERSION}/SHA256SUMS.txt" -o "/tmp/blood-dl/SHA256SUMS.txt"
+          (cd /tmp/blood-dl && grep "blood-${VERSION}-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -)
+          tar -xzf "/tmp/blood-dl/blood-${VERSION}-linux-x86_64.tar.gz" -C "$HOME/.local/blood-${VERSION}"
+          ln -sf "$HOME/.local/blood-${VERSION}/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Blood check, test, and generic release build
+        run: |
+          blood --version
+          blood check
+          blood test
+          BLOOD_CPU=generic blood build --release -o ./coppervein
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Edge verifier test and static build
+        working-directory: edge-proxy/ed25519_verifier
+        run: |
+          go test -race -v ./...
+          CGO_ENABLED=0 go build -o ./ed25519_verifier .
+
+      - name: Phase 0 end-to-end smoke test
+        run: bash scripts/phase0_smoke.sh
