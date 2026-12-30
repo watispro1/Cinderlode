@@ -1,0 +1,139 @@
+namespace coppervein.domain
+
+test "ledger validate_legs accepts balanced batches and rejects invalid ones" {
+    let balanced: Vec<LedgerLeg> = [
+        LedgerLeg { account_id: "g:1:u:a:wallet", currency: .Shards, amount_minor: -1000i64, reason_code: "transfer_out" },
+        LedgerLeg { account_id: "g:1:u:b:wallet", currency: .Shards, amount_minor: 975i64, reason_code: "transfer_in" },
+        LedgerLeg { account_id: "g:1:system:sink_burn", currency: .Shards, amount_minor: 25i64, reason_code: "transfer_fee" },
+    ]
+    validate_legs(balanced.view_of())?
+
+    let single: Vec<LedgerLeg> = [
+        LedgerLeg { account_id: "g:1:u:a:wallet", currency: .Shards, amount_minor: 100i64, reason_code: "mint" },
+    ]
+    let empty_err: bool = try {
+        validate_legs(single.view_of())?
+        false
+    } catch {
+        EconErr.EmptyBatch => true,
+        _ => false,
+    }
+    assert empty_err
+
+    let zero_leg: Vec<LedgerLeg> = [
+        LedgerLeg { account_id: "g:1:u:a:wallet", currency: .Shards, amount_minor: 0i64, reason_code: "noop" },
+        LedgerLeg { account_id: "g:1:u:b:wallet", currency: .Shards, amount_minor: 0i64, reason_code: "noop" },
+    ]
+    let zero_err: bool = try {
+        validate_legs(zero_leg.view_of())?
+        false
+    } catch {
+        EconErr.ZeroAmount => true,
+        _ => false,
+    }
+    assert zero_err
+
+    let unbalanced: Vec<LedgerLeg> = [
+        LedgerLeg { account_id: "g:1:u:a:wallet", currency: .Shards, amount_minor: -1000i64, reason_code: "transfer_out" },
+        LedgerLeg { account_id: "g:1:u:b:wallet", currency: .Shards, amount_minor: 999i64, reason_code: "transfer_in" },
+    ]
+    let unbal_err: bool = try {
+        validate_legs(unbalanced.view_of())?
+        false
+    } catch {
+        EconErr.UnbalancedBatch { .. } => true,
+        _ => false,
+    }
+    assert unbal_err
+}
+
+test "ledger transfer_atomic enforces balance, fees, and supply conservation" {
+    provide { coppervein.effects.MemLedgerStore, std.sys.Clock.Fixed } {
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:system:faucet_mint", .None, .SystemMint, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:system:sink_burn", .None, .SystemSink, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:a:wallet", .Some("a"), .Wallet, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:b:wallet", .Some("b"), .Wallet, .Shards, 0i64)?
+
+        mint_atomic("g:1", "g:1:system:faucet_mint", "g:1:u:a:wallet", .Shards, 10_000i64, "seed", .Some("a"), "mint-1")?
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 10_000i64
+        assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+
+        let split = transfer_atomic(
+            "g:1", "g:1:u:a:wallet", "g:1:u:b:wallet", "g:1:system:sink_burn",
+            .Shards, 4_000i64, 250u32, .Some("a"), "tx-1",
+        )?
+        assert split.fee_minor == 100i64
+        assert split.net_minor == 3_900i64
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 6_000i64
+        assert coppervein.effects.LedgerStore.balance("g:1:u:b:wallet")? == 3_900i64
+        assert coppervein.effects.LedgerStore.balance("g:1:system:sink_burn")? == 100i64
+        assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+
+        // Insufficient funds must roll back cleanly
+        let insuf: bool = try {
+            let _ = transfer_atomic(
+                "g:1", "g:1:u:a:wallet", "g:1:u:b:wallet", "g:1:system:sink_burn",
+                .Shards, 7_000i64, 250u32, .Some("a"), "tx-insuf",
+            )?
+            false
+        } catch {
+            EconErr.InsufficientFunds { .. } => true,
+            _ => false,
+        }
+        assert insuf
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 6_000i64
+        assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+    }
+}
+
+test "ledger transfer_atomic handles self-transfer, frozen accounts, and idempotency replay" {
+    provide { coppervein.effects.MemLedgerStore, std.sys.Clock.Fixed } {
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:system:faucet_mint", .None, .SystemMint, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:system:sink_burn", .None, .SystemSink, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:a:wallet", .Some("a"), .Wallet, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:b:wallet", .Some("b"), .Wallet, .Shards, 0i64)?
+
+        mint_atomic("g:1", "g:1:system:faucet_mint", "g:1:u:a:wallet", .Shards, 5_000i64, "seed", .Some("a"), "mint-self")?
+
+        // Self-transfer with 10% fee: available >= 1000, net change on a is -100, sink +100
+        let self_split = transfer_atomic(
+            "g:1", "g:1:u:a:wallet", "g:1:u:a:wallet", "g:1:system:sink_burn",
+            .Shards, 1_000i64, 1_000u32, .Some("a"), "tx-self",
+        )?
+        assert self_split.fee_minor == 100i64
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 4_900i64
+        assert coppervein.effects.LedgerStore.balance("g:1:system:sink_burn")? == 100i64
+        assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+
+        // Replay same idempotency key must NOT double-debit
+        let _replay = transfer_atomic(
+            "g:1", "g:1:u:a:wallet", "g:1:u:a:wallet", "g:1:system:sink_burn",
+            .Shards, 1_000i64, 1_000u32, .Some("a"), "tx-self",
+        )?
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 4_900i64
+        assert coppervein.effects.LedgerStore.balance("g:1:system:sink_burn")? == 100i64
+
+        // Freeze target account -> transfer must fail AccountFrozen without changing balances
+        coppervein.effects.LedgerStore.set_frozen("g:1:u:b:wallet", true, 1i64)?
+        let frozen_err: bool = try {
+            let _ = transfer_atomic(
+                "g:1", "g:1:u:a:wallet", "g:1:u:b:wallet", "g:1:system:sink_burn",
+                .Shards, 500i64, 100u32, .Some("a"), "tx-frozen",
+            )?
+            false
+        } catch {
+            EconErr.AccountFrozen { .. } => true,
+            _ => false,
+        }
+        assert frozen_err
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 4_900i64
+        assert coppervein.effects.LedgerStore.balance("g:1:u:b:wallet")? == 0i64
+        assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+
+        // Burn atomic conserves supply
+        burn_atomic("g:1", "g:1:u:a:wallet", "g:1:system:sink_burn", .Shards, 400i64, "repair", .Some("a"), "burn-1")?
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 4_500i64
+        assert coppervein.effects.LedgerStore.balance("g:1:system:sink_burn")? == 500i64
+        assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+    }
+}

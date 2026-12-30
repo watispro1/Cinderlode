@@ -1,0 +1,371 @@
+namespace coppervein.effects
+
+/// Capability service abstracting Coppervein's double-entry ledger storage
+/// across `MemLedgerStore` (deterministic tests), `BsqliteStore` (SQLite WAL),
+/// and future `PgStore` (PostgreSQL).
+pub service LedgerStore {
+    fn ensure_account(
+        guild_id: str,
+        account_id: str,
+        owner_user_id: Option<str>,
+        kind: coppervein.domain.AccountKind,
+        currency: coppervein.domain.Currency,
+        ts_ms: i64,
+    ) -> () fails { coppervein.domain.StoreErr }
+
+    fn set_frozen(account_id: str, frozen: bool, ts_ms: i64) -> () fails { coppervein.domain.StoreErr }
+    fn is_frozen(account_id: str) -> bool fails { coppervein.domain.StoreErr }
+    fn balance(account_id: str) -> i64 fails { coppervein.domain.StoreErr }
+    fn has_idempotency_key(idem_key: str) -> bool fails { coppervein.domain.StoreErr }
+
+    fn begin(tx_id: str, idem_key: str) -> coppervein.storage.TxGuard fails { coppervein.domain.StoreErr }
+
+    fn append_leg(
+        mut tx: coppervein.storage.TxGuard,
+        guild_id: str,
+        leg: coppervein.domain.LedgerLeg,
+        actor_user_id: Option<str>,
+        ts_ms: i64,
+    ) -> () fails { coppervein.domain.EconErr, coppervein.domain.StoreErr }
+
+    fn commit(move tx: coppervein.storage.TxGuard) -> () fails { coppervein.domain.EconErr, coppervein.domain.StoreErr }
+    fn rollback(move tx: coppervein.storage.TxGuard) -> ()
+
+    fn audit_supply(guild_id: str, currency: coppervein.domain.Currency) -> i64 fails { coppervein.domain.StoreErr }
+}
+
+priv struct MemAccount {
+    guild_id: str,
+    kind: coppervein.domain.AccountKind,
+    currency: coppervein.domain.Currency,
+    balance_minor: i64,
+    is_frozen: bool,
+    updated_at_ms: i64,
+}
+
+priv struct MemEntry {
+    tx_id: str,
+    guild_id: str,
+    account_id: str,
+    currency: coppervein.domain.Currency,
+    amount_minor: i64,
+    reason_code: str,
+    idempotency_key: str,
+    created_at_ms: i64,
+}
+
+priv struct PendingLeg {
+    guild_id: str,
+    leg: coppervein.domain.LedgerLeg,
+    ts_ms: i64,
+}
+
+priv struct MemState {
+    accounts: std.Map<str, MemAccount>,
+    entries: Vec<MemEntry>,
+    idem_keys: std.Set<str>,
+    active_tx: Option<str>,
+    pending: Vec<PendingLeg>,
+}
+
+priv enum CommitOutcome {
+    Ok,
+    Econ(coppervein.domain.EconErr),
+    Store(coppervein.domain.StoreErr),
+}
+
+priv fn mem_state_new() -> MemState {
+    MemState {
+        accounts: std.Map.new<str, MemAccount>(),
+        entries: [],
+        idem_keys: std.Set.new<str>(),
+        active_tx: .None,
+        pending: [],
+    }
+}
+
+priv fn mem_store_open() -> std.sync.Shared<std.sync.Mutex<MemState>> {
+    std.sync.Shared.new_mutex<MemState>(mem_state_new())
+}
+
+priv fn mem_store_close(move s: std.sync.Shared<std.sync.Mutex<MemState>>) {
+    std.sync.Shared.release_mutex<MemState>(move s)
+}
+
+/// Deterministic in-memory `LedgerStore` layer for fast unit and `std.Tape` property tests.
+pub layer MemLedgerStore: LedgerStore {
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = mem_store_open()
+    defer mem_store_close(move state)
+
+    fn ensure_account(
+        guild_id: str,
+        account_id: str,
+        _owner_user_id: Option<str>,
+        kind: coppervein.domain.AccountKind,
+        currency: coppervein.domain.Currency,
+        ts_ms: i64,
+    ) -> () fails { coppervein.domain.StoreErr } {
+        std.sync.Shared.with_mutex<MemState, ()>(state, |mut st: MemState| -> () {
+            if !st.accounts.contains(account_id) {
+                st.accounts.insert(account_id.clone(), MemAccount {
+                    guild_id: guild_id.clone(),
+                    kind: kind,
+                    currency: currency,
+                    balance_minor: 0i64,
+                    is_frozen: false,
+                    updated_at_ms: ts_ms,
+                })
+            }
+        })
+    }
+
+    fn set_frozen(account_id: str, frozen: bool, ts_ms: i64) -> () fails { coppervein.domain.StoreErr } {
+        let res: Result<(), coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<MemState, Result<(), coppervein.domain.StoreErr>>(state, |mut st: MemState| -> Result<(), coppervein.domain.StoreErr> {
+            let acct: MemAccount = try {
+                st.accounts.get(account_id)?
+            } catch {
+                std.NotFound { .. } => return .Err(coppervein.domain.StoreErr.AccountNotFound { account_id: account_id.clone() }),
+            }
+            st.accounts.insert(account_id.clone(), MemAccount {
+                guild_id: acct.guild_id,
+                kind: acct.kind,
+                currency: acct.currency,
+                balance_minor: acct.balance_minor,
+                is_frozen: frozen,
+                updated_at_ms: ts_ms,
+            })
+            .Ok(())
+        })
+        match res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn is_frozen(account_id: str) -> bool fails { coppervein.domain.StoreErr } {
+        let res: Result<bool, coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<MemState, Result<bool, coppervein.domain.StoreErr>>(state, |mut st: MemState| -> Result<bool, coppervein.domain.StoreErr> {
+            let .Some(acct) = st.accounts.get_view(account_id) else {
+                return .Err(coppervein.domain.StoreErr.AccountNotFound { account_id: account_id.clone() })
+            }
+            .Ok(acct.is_frozen)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn balance(account_id: str) -> i64 fails { coppervein.domain.StoreErr } {
+        let res: Result<i64, coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<MemState, Result<i64, coppervein.domain.StoreErr>>(state, |mut st: MemState| -> Result<i64, coppervein.domain.StoreErr> {
+            let .Some(acct) = st.accounts.get_view(account_id) else {
+                return .Err(coppervein.domain.StoreErr.AccountNotFound { account_id: account_id.clone() })
+            }
+            .Ok(acct.balance_minor)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn has_idempotency_key(idem_key: str) -> bool fails { coppervein.domain.StoreErr } {
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut st: MemState| -> bool {
+            st.idem_keys.contains(idem_key)
+        })
+    }
+
+    fn begin(tx_id: str, idem_key: str) -> coppervein.storage.TxGuard fails { coppervein.domain.StoreErr } {
+        let res: Result<(), coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<MemState, Result<(), coppervein.domain.StoreErr>>(state, |mut st: MemState| -> Result<(), coppervein.domain.StoreErr> {
+            if st.idem_keys.contains(idem_key) {
+                return .Err(coppervein.domain.StoreErr.DuplicateIdempotencyKey { key: idem_key.clone() })
+            }
+            if st.active_tx is .Some(_) {
+                return .Err(coppervein.domain.StoreErr.TxNotActive)
+            }
+            st.active_tx = .Some(tx_id.clone())
+            st.pending.clear()
+            .Ok(())
+        })
+        match res {
+            .Ok(_) => coppervein.storage.TxGuard.new(tx_id, idem_key),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn append_leg(
+        mut tx: coppervein.storage.TxGuard,
+        guild_id: str,
+        leg: coppervein.domain.LedgerLeg,
+        _actor_user_id: Option<str>,
+        ts_ms: i64,
+    ) -> () fails { coppervein.domain.EconErr, coppervein.domain.StoreErr } {
+        let tx_id: str = tx.tx_id.clone()
+        let res: Result<(), coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<MemState, Result<(), coppervein.domain.StoreErr>>(state, |mut st: MemState| -> Result<(), coppervein.domain.StoreErr> {
+            let .Some(cur) = st.active_tx else {
+                return .Err(coppervein.domain.StoreErr.TxNotActive)
+            }
+            if cur != tx_id {
+                return .Err(coppervein.domain.StoreErr.TxNotActive)
+            }
+            if !st.accounts.contains(leg.account_id) {
+                return .Err(coppervein.domain.StoreErr.AccountNotFound { account_id: leg.account_id.clone() })
+            }
+            st.pending.push(PendingLeg {
+                guild_id: guild_id.clone(),
+                leg: leg.clone(),
+                ts_ms: ts_ms,
+            })
+            .Ok(())
+        })
+        match res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn commit(move tx: coppervein.storage.TxGuard) -> () fails { coppervein.domain.EconErr, coppervein.domain.StoreErr } {
+        let tx_id: str = tx.tx_id.clone()
+        let idem_key: str = tx.idempotency_key.clone()
+        coppervein.storage.TxGuard.consume(move tx)
+
+        let outcome: CommitOutcome = std.sync.Shared.with_mutex<MemState, CommitOutcome>(state, |mut st: MemState| -> CommitOutcome {
+            let .Some(cur) = st.active_tx else {
+                return CommitOutcome.Store(coppervein.domain.StoreErr.TxNotActive)
+            }
+            if cur != tx_id {
+                return CommitOutcome.Store(coppervein.domain.StoreErr.TxNotActive)
+            }
+
+            let legs: Vec<coppervein.domain.LedgerLeg> = []
+            let i: u64 = 0u64
+            while i < st.pending.len() {
+                legs.push(st.pending[i].leg.clone())
+                i = i + 1u64
+            }
+
+            let val_res: Result<(), coppervein.domain.EconErr> = try {
+                coppervein.domain.validate_legs(legs.view_of())?
+            }
+            if val_res is .Err(e) {
+                st.active_tx = .None
+                st.pending.clear()
+                return CommitOutcome.Econ(e)
+            }
+
+            let staged: std.Map<str, i64> = std.Map.new<str, i64>()
+            let j: u64 = 0u64
+            while j < st.pending.len() {
+                let p_acct_id: str = st.pending[j].leg.account_id.clone()
+                let delta: i64 = st.pending[j].leg.amount_minor
+                let .Some(acct) = st.accounts.get_view(p_acct_id) else {
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return CommitOutcome.Store(coppervein.domain.StoreErr.AccountNotFound { account_id: p_acct_id })
+                }
+                let cur_bal: i64 = staged.get(p_acct_id) ?? acct.balance_minor
+                let next_res: Result<i64, coppervein.domain.EconErr> = try {
+                    coppervein.domain.checked_add_i64(cur_bal, delta)?
+                }
+                let next_bal: i64 = match next_res {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        st.active_tx = .None
+                        st.pending.clear()
+                        return CommitOutcome.Econ(e)
+                    },
+                }
+                staged.insert(p_acct_id, next_bal)
+                j = j + 1u64
+            }
+
+            let k: u64 = 0u64
+            while k < st.pending.len() {
+                let p_acct_id: str = st.pending[k].leg.account_id.clone()
+                let .Some(acct) = st.accounts.get_view(p_acct_id) else {
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return CommitOutcome.Store(coppervein.domain.StoreErr.AccountNotFound { account_id: p_acct_id })
+                }
+                let final_bal: i64 = staged.get(p_acct_id) ?? acct.balance_minor
+                if !acct.kind.allows_negative() && final_bal < 0i64 {
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return CommitOutcome.Econ(coppervein.domain.EconErr.InsufficientFunds {
+                        available: acct.balance_minor,
+                        required: -final_bal,
+                    })
+                }
+                k = k + 1u64
+            }
+
+            let m: u64 = 0u64
+            while m < st.pending.len() {
+                let p_acct_id: str = st.pending[m].leg.account_id.clone()
+                let p_ts: i64 = st.pending[m].ts_ms
+                let acct: MemAccount = try {
+                    st.accounts.get(p_acct_id)?
+                } catch {
+                    std.NotFound { .. } => return CommitOutcome.Store(coppervein.domain.StoreErr.AccountNotFound { account_id: p_acct_id }),
+                }
+                let new_bal: i64 = staged.get(p_acct_id) ?? acct.balance_minor
+                st.accounts.insert(p_acct_id.clone(), MemAccount {
+                    guild_id: acct.guild_id,
+                    kind: acct.kind,
+                    currency: acct.currency,
+                    balance_minor: new_bal,
+                    is_frozen: acct.is_frozen,
+                    updated_at_ms: p_ts,
+                })
+                st.entries.push(MemEntry {
+                    tx_id: tx_id.clone(),
+                    guild_id: st.pending[m].guild_id.clone(),
+                    account_id: p_acct_id,
+                    currency: st.pending[m].leg.currency,
+                    amount_minor: st.pending[m].leg.amount_minor,
+                    reason_code: st.pending[m].leg.reason_code.clone(),
+                    idempotency_key: idem_key.clone(),
+                    created_at_ms: p_ts,
+                })
+                m = m + 1u64
+            }
+
+            st.idem_keys.insert(idem_key.clone())
+            st.active_tx = .None
+            st.pending.clear()
+            CommitOutcome.Ok
+        })
+
+        match outcome {
+            .Ok => (),
+            .Econ(e) => fail e,
+            .Store(e) => fail e,
+        }
+    }
+
+    fn rollback(move tx: coppervein.storage.TxGuard) -> () {
+        let tx_id: str = tx.tx_id.clone()
+        coppervein.storage.TxGuard.consume(move tx)
+        std.sync.Shared.with_mutex<MemState, ()>(state, |mut st: MemState| -> () {
+            if st.active_tx is .Some(cur) {
+                if cur == tx_id {
+                    st.active_tx = .None
+                    st.pending.clear()
+                }
+            }
+        })
+    }
+
+    fn audit_supply(guild_id: str, currency: coppervein.domain.Currency) -> i64 fails { coppervein.domain.StoreErr } {
+        std.sync.Shared.with_mutex<MemState, i64>(state, |mut st: MemState| -> i64 {
+            let sum: i64 = 0i64
+            let i: u64 = 0u64
+            while i < st.entries.len() {
+                if st.entries[i].guild_id == guild_id && st.entries[i].currency == currency {
+                    sum = sum + st.entries[i].amount_minor
+                }
+                i = i + 1u64
+            }
+            sum
+        })
+    }
+}

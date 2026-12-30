@@ -1,0 +1,20 @@
+namespace coppervein.storage
+
+/// Linear transaction guard: MUST be consumed exactly once by `LedgerStore.commit(move tx)`
+/// or `LedgerStore.rollback(move tx)`. Dropping on any error path is a compile-time error.
+pub linear struct TxGuard {
+    pub tx_id: str,
+    pub idempotency_key: str,
+}
+
+pub fn TxGuard.new(tx_id: str, idempotency_key: str) -> TxGuard {
+    TxGuard {
+        tx_id: tx_id.clone(),
+        idempotency_key: idempotency_key.clone(),
+    }
+}
+
+/// Consumes a linear `TxGuard` after the store has finished committing or rolling back.
+pub fn TxGuard.consume(move tx: TxGuard) {
+    let TxGuard { tx_id: _, idempotency_key: _ } = move tx
+}
