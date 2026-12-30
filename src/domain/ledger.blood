@@ -49,8 +49,10 @@ pub fn validate_legs(legs: [LedgerLeg]) -> () fails { EconErr } {
     if legs.len < 2u64 {
         fail EconErr.EmptyBatch
     }
-    let shd_sum: i64 = 0i64
-    let bln_sum: i64 = 0i64
+    let shd_pos: uint.U128 = uint.U128.from_u64(0u64)
+    let shd_neg: uint.U128 = uint.U128.from_u64(0u64)
+    let bln_pos: uint.U128 = uint.U128.from_u64(0u64)
+    let bln_neg: uint.U128 = uint.U128.from_u64(0u64)
     let i: u64 = 0u64
     while i < legs.len {
         let amt: i64 = legs[i].amount_minor
@@ -58,16 +60,26 @@ pub fn validate_legs(legs: [LedgerLeg]) -> () fails { EconErr } {
             fail EconErr.ZeroAmount
         }
         match legs[i].currency {
-            .Shards => { shd_sum = checked_add_i64(shd_sum, amt)? },
-            .Bullion => { bln_sum = checked_add_i64(bln_sum, amt)? },
+            .Shards => {
+                let (np, nn) = accum_signed_u128(shd_pos, shd_neg, amt)?
+                shd_pos = np
+                shd_neg = nn
+            },
+            .Bullion => {
+                let (np, nn) = accum_signed_u128(bln_pos, bln_neg, amt)?
+                bln_pos = np
+                bln_neg = nn
+            },
         }
         i = i + 1u64
     }
-    if shd_sum != 0i64 {
-        fail EconErr.UnbalancedBatch { currency_code: "SHD", drift: shd_sum }
+    let shd_drift: i64 = signed_diff_u128(shd_pos, shd_neg)?
+    if shd_drift != 0i64 {
+        fail EconErr.UnbalancedBatch { currency_code: "SHD", drift: shd_drift }
     }
-    if bln_sum != 0i64 {
-        fail EconErr.UnbalancedBatch { currency_code: "BLN", drift: bln_sum }
+    let bln_drift: i64 = signed_diff_u128(bln_pos, bln_neg)?
+    if bln_drift != 0i64 {
+        fail EconErr.UnbalancedBatch { currency_code: "BLN", drift: bln_drift }
     }
 }
 
@@ -104,8 +116,17 @@ pub fn transfer_atomic(
         fail EconErr.AccountFrozen { account_id: to_acct.clone() }
     }
 
+    let tx_res: Result<coppervein.storage.TxGuard, StoreErr> = try {
+        coppervein.effects.LedgerStore.begin("tx-$idem_key", idem_key)?
+    }
+    let t0: coppervein.storage.TxGuard = match tx_res {
+        .Ok(g) => g,
+        .Err(StoreErr.DuplicateIdempotencyKey { .. }) => return split,
+        .Err(e) => fail e,
+    }
+
     let tx: coppervein.storage.TxGuard = {
-        let t: coppervein.storage.TxGuard = coppervein.effects.LedgerStore.begin("tx-$idem_key", idem_key)?
+        let t: coppervein.storage.TxGuard = move t0
         errdefer coppervein.effects.LedgerStore.rollback(move t)
 
         let available: i64 = coppervein.effects.LedgerStore.balance(from_acct)?

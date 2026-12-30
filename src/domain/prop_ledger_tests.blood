@@ -29,9 +29,9 @@ test "prop_ledger 10,000 randomized multi-account trials conserve supply with ze
         let seq: u64 = 0u64
         verify.property(seed: 2u64, trials: 10_000u64) { mut t =>
             seq = seq + 1u64
-            let op: u64 = t.pick(5u64)
-            let amount: i64 = (t.pick(50_000u64) + 1u64).to_i64()
-            let fee_bps: u32 = t.pick(1_501u64).to_u32()
+            let op: u64 = t.pick(6u64)
+            let amount: i64 = (t.pick(1_000_000u64) + 1u64).to_i64()
+            let fee_bps: u32 = t.pick(10_001u64).to_u32()
             let from_idx: u64 = t.pick(3u64)
             let to_idx: u64 = t.pick(3u64)
 
@@ -50,33 +50,54 @@ test "prop_ledger 10,000 randomized multi-account trials conserve supply with ze
                 "g:prop:u:c:wallet"
             }
 
-            // Exercise mint, transfer (including self-transfer), burn, replay, and freeze/unfreeze
-            if op == 0u64 {
+            // Only expected domain rejections are tolerated; Overflow/DbError/Mismatch fail the property!
+            let op_ok: bool = if op == 0u64 {
                 try {
                     mint_atomic("g:prop", "g:prop:system:mint", to_acct, .Shards, amount, "prop_mint", .None, "k-$seq")?
+                    true
                 } catch {
-                    _ => (),
+                    EconErr.AccountFrozen { .. } => true,
+                    _ => false,
                 }
             } else if op == 1u64 || op == 2u64 {
                 try {
                     let _ = transfer_atomic("g:prop", from_acct, to_acct, "g:prop:system:sink", .Shards, amount, fee_bps, .None, "k-$seq")?
+                    true
                 } catch {
-                    _ => (),
+                    EconErr.InsufficientFunds { .. } | EconErr.AccountFrozen { .. } => true,
+                    _ => false,
                 }
             } else if op == 3u64 {
                 try {
                     burn_atomic("g:prop", from_acct, "g:prop:system:sink", .Shards, amount, "prop_burn", .None, "k-$seq")?
+                    true
                 } catch {
-                    _ => (),
+                    EconErr.InsufficientFunds { .. } | EconErr.AccountFrozen { .. } => true,
+                    _ => false,
                 }
-            } else {
+            } else if op == 4u64 {
                 // Replay previous idempotency key (must be a no-op)
                 let prev: u64 = if seq > 1u64 { seq - 1u64 } else { 1u64 }
                 try {
                     let _ = transfer_atomic("g:prop", from_acct, to_acct, "g:prop:system:sink", .Shards, amount, fee_bps, .None, "k-$prev")?
+                    true
                 } catch {
-                    _ => (),
+                    EconErr.InsufficientFunds { .. } | EconErr.AccountFrozen { .. } => true,
+                    _ => false,
                 }
+            } else {
+                // Toggle freeze/unfreeze on a random user wallet
+                let freeze_flag: bool = t.pick(2u64) == 1u64
+                try {
+                    coppervein.effects.LedgerStore.set_frozen(from_acct, freeze_flag, seq.to_i64())?
+                    true
+                } catch {
+                    _ => false,
+                }
+            }
+
+            if !op_ok {
+                return false
             }
 
             let ok: bool = try {
@@ -110,18 +131,21 @@ test "prop_ledger std.Tape transfers conserve total supply and never go negative
 
         let initial_alice: i64 = (random.pick(10_000u64) + 1u64).to_i64()
         let amount: i64 = (random.pick(12_000u64) + 1u64).to_i64()
-        let fee_bps: u32 = random.pick(501u64).to_u32()
+        let fee_bps: u32 = random.pick(10_001u64).to_u32()
 
         mint_atomic("g:tape", "g:tape:system:mint", "g:tape:u:a:wallet", .Shards, initial_alice, "seed", .Some("a"), "seed-$seed")?
 
-        try {
+        let xfer_ok: bool = try {
             let _ = transfer_atomic(
                 "g:tape", "g:tape:u:a:wallet", "g:tape:u:b:wallet", "g:tape:system:sink",
                 .Shards, amount, fee_bps, .Some("a"), "idem-$seed",
             )?
+            true
         } catch {
-            _ => (),
+            EconErr.InsufficientFunds { .. } => true,
+            _ => false,
         }
+        assert xfer_ok
 
         let a: i64 = coppervein.effects.LedgerStore.balance("g:tape:u:a:wallet")?
         let b: i64 = coppervein.effects.LedgerStore.balance("g:tape:u:b:wallet")?

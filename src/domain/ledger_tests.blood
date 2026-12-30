@@ -137,3 +137,95 @@ test "ledger transfer_atomic handles self-transfer, frozen accounts, and idempot
         assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
     }
 }
+
+test "ledger rejects currency mismatch, cross-guild legs, frozen sink, and i64.MIN overdraft without trap" {
+    provide { coppervein.effects.MemLedgerStore, std.sys.Clock.Fixed } {
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:system:mint", .None, .SystemMint, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:system:sink", .None, .SystemSink, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:a:wallet", .Some("a"), .Wallet, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:a:bln", .Some("a"), .Wallet, .Bullion, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:2", "g:2:u:b:wallet", .Some("b"), .Wallet, .Shards, 0i64)?
+
+        mint_atomic("g:1", "g:1:system:mint", "g:1:u:a:wallet", .Shards, 5_000i64, "seed", .None, "m-1")?
+
+        // 1. Currency mismatch (SHD leg posted to BLN account) must fail CurrencyMismatch
+        let cur_err: bool = try {
+            let _ = transfer_atomic(
+                "g:1", "g:1:u:a:wallet", "g:1:u:a:bln", "g:1:system:sink",
+                .Shards, 100i64, 0u32, .None, "tx-cur-mis",
+            )?
+            false
+        } catch {
+            EconErr.CurrencyMismatch { .. } => true,
+            _ => false,
+        }
+        assert cur_err
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 5_000i64
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:bln")? == 0i64
+
+        // 2. Cross-guild transfer (g:1 account -> g:2 account) must fail GuildMismatch
+        let guild_err: bool = try {
+            let _ = transfer_atomic(
+                "g:1", "g:1:u:a:wallet", "g:2:u:b:wallet", "g:1:system:sink",
+                .Shards, 100i64, 0u32, .None, "tx-guild-mis",
+            )?
+            false
+        } catch {
+            EconErr.GuildMismatch { .. } => true,
+            _ => false,
+        }
+        assert guild_err
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 5_000i64
+        assert coppervein.effects.LedgerStore.balance("g:2:u:b:wallet")? == 0i64
+
+        // 3. Frozen sink account must fail AccountFrozen inside commit
+        coppervein.effects.LedgerStore.set_frozen("g:1:system:sink", true, 1i64)?
+        let sink_frozen: bool = try {
+            let _ = transfer_atomic(
+                "g:1", "g:1:u:a:wallet", "g:1:u:a:wallet", "g:1:system:sink",
+                .Shards, 1_000i64, 100u32, .None, "tx-sink-frozen",
+            )?
+            false
+        } catch {
+            EconErr.AccountFrozen { .. } => true,
+            _ => false,
+        }
+        assert sink_frozen
+        coppervein.effects.LedgerStore.set_frozen("g:1:system:sink", false, 2i64)?
+
+        // 4. Self-transfer at 0 bps and 10_000 bps
+        let s0 = transfer_atomic("g:1", "g:1:u:a:wallet", "g:1:u:a:wallet", "g:1:system:sink", .Shards, 500i64, 0u32, .None, "tx-self-0")?
+        assert s0.fee_minor == 0i64
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 5_000i64
+
+        let s100 = transfer_atomic("g:1", "g:1:u:a:wallet", "g:1:u:a:wallet", "g:1:system:sink", .Shards, 500i64, 10_000u32, .None, "tx-self-100")?
+        assert s100.fee_minor == 500i64
+        assert s100.net_minor == 0i64
+        assert coppervein.effects.LedgerStore.balance("g:1:u:a:wallet")? == 4_500i64
+        assert coppervein.effects.LedgerStore.balance("g:1:system:sink")? == 500i64
+
+        // 5. Direct balanced batch driving non-mint account to i64.MIN must fail InsufficientFunds without trapping
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:c:wallet", .Some("c"), .Wallet, .Shards, 0i64)?
+        coppervein.effects.LedgerStore.ensure_account("g:1", "g:1:u:d:wallet", .Some("d"), .Wallet, .Shards, 0i64)?
+        let tx: coppervein.storage.TxGuard = {
+            let t: coppervein.storage.TxGuard = coppervein.effects.LedgerStore.begin("tx-min", "idem-min")?
+            errdefer coppervein.effects.LedgerStore.rollback(move t)
+            coppervein.effects.LedgerStore.append_leg(mut t, "g:1", LedgerLeg { account_id: "g:1:u:c:wallet", currency: .Shards, amount_minor: -std.i64.MAX, reason_code: "d1" }, .None, 3i64)?
+            coppervein.effects.LedgerStore.append_leg(mut t, "g:1", LedgerLeg { account_id: "g:1:u:c:wallet", currency: .Shards, amount_minor: -1i64, reason_code: "d2" }, .None, 3i64)?
+            coppervein.effects.LedgerStore.append_leg(mut t, "g:1", LedgerLeg { account_id: "g:1:u:d:wallet", currency: .Shards, amount_minor: std.i64.MAX, reason_code: "c1" }, .None, 3i64)?
+            coppervein.effects.LedgerStore.append_leg(mut t, "g:1", LedgerLeg { account_id: "g:1:system:mint", currency: .Shards, amount_minor: 1i64, reason_code: "c2" }, .None, 3i64)?
+            move t
+        }
+        let min_insuf: bool = try {
+            coppervein.effects.LedgerStore.commit(move tx)?
+            false
+        } catch {
+            EconErr.InsufficientFunds { .. } => true,
+            _ => false,
+        }
+        assert min_insuf
+        assert coppervein.effects.LedgerStore.balance("g:1:u:c:wallet")? == 0i64
+        assert coppervein.effects.LedgerStore.audit_supply("g:1", .Shards)? == 0i64
+    }
+}
+

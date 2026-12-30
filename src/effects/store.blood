@@ -74,6 +74,14 @@ priv enum CommitOutcome {
     Store(coppervein.domain.StoreErr),
 }
 
+priv fn safe_shortfall_i64(final_bal: i64) -> i64 {
+    if final_bal == std.i64.MIN {
+        std.i64.MAX
+    } else {
+        -final_bal
+    }
+}
+
 priv fn mem_state_new() -> MemState {
     MemState {
         accounts: std.Map.new<str, MemAccount>(),
@@ -180,7 +188,7 @@ pub layer MemLedgerStore: LedgerStore {
                 return .Err(coppervein.domain.StoreErr.DuplicateIdempotencyKey { key: idem_key.clone() })
             }
             if st.active_tx is .Some(_) {
-                return .Err(coppervein.domain.StoreErr.TxNotActive)
+                return .Err(coppervein.domain.StoreErr.TxAlreadyActive)
             }
             st.active_tx = .Some(tx_id.clone())
             st.pending.clear()
@@ -199,7 +207,7 @@ pub layer MemLedgerStore: LedgerStore {
         _actor_user_id: Option<str>,
         ts_ms: i64,
     ) -> () fails { coppervein.domain.EconErr, coppervein.domain.StoreErr } {
-        let tx_id: str = tx.tx_id.clone()
+        let tx_id: str = tx.tx_id()
         let res: Result<(), coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<MemState, Result<(), coppervein.domain.StoreErr>>(state, |mut st: MemState| -> Result<(), coppervein.domain.StoreErr> {
             let .Some(cur) = st.active_tx else {
                 return .Err(coppervein.domain.StoreErr.TxNotActive)
@@ -224,8 +232,8 @@ pub layer MemLedgerStore: LedgerStore {
     }
 
     fn commit(move tx: coppervein.storage.TxGuard) -> () fails { coppervein.domain.EconErr, coppervein.domain.StoreErr } {
-        let tx_id: str = tx.tx_id.clone()
-        let idem_key: str = tx.idempotency_key.clone()
+        let tx_id: str = tx.tx_id()
+        let idem_key: str = tx.idempotency_key()
         coppervein.storage.TxGuard.consume(move tx)
 
         let outcome: CommitOutcome = std.sync.Shared.with_mutex<MemState, CommitOutcome>(state, |mut st: MemState| -> CommitOutcome {
@@ -234,6 +242,11 @@ pub layer MemLedgerStore: LedgerStore {
             }
             if cur != tx_id {
                 return CommitOutcome.Store(coppervein.domain.StoreErr.TxNotActive)
+            }
+            if st.idem_keys.contains(idem_key) {
+                st.active_tx = .None
+                st.pending.clear()
+                return CommitOutcome.Store(coppervein.domain.StoreErr.DuplicateIdempotencyKey { key: idem_key.clone() })
             }
 
             let legs: Vec<coppervein.domain.LedgerLeg> = []
@@ -252,16 +265,57 @@ pub layer MemLedgerStore: LedgerStore {
                 return CommitOutcome.Econ(e)
             }
 
+            // Enforce guild consistency, currency match, frozen accounts, and unique (idem, acct, reason)
+            let batch_guild: str = st.pending[0u64].guild_id.clone()
+            let seen_leg_keys: std.Set<str> = std.Set.new<str>()
             let staged: std.Map<str, i64> = std.Map.new<str, i64>()
+
             let j: u64 = 0u64
             while j < st.pending.len() {
+                let p_guild: str = st.pending[j].guild_id.clone()
                 let p_acct_id: str = st.pending[j].leg.account_id.clone()
+                let p_curr: coppervein.domain.Currency = st.pending[j].leg.currency
                 let delta: i64 = st.pending[j].leg.amount_minor
+                let reason: str = st.pending[j].leg.reason_code.clone()
+
                 let .Some(acct) = st.accounts.get_view(p_acct_id) else {
                     st.active_tx = .None
                     st.pending.clear()
                     return CommitOutcome.Store(coppervein.domain.StoreErr.AccountNotFound { account_id: p_acct_id })
                 }
+                if p_guild != batch_guild || acct.guild_id != batch_guild {
+                    let got_g: str = if acct.guild_id != batch_guild { acct.guild_id.clone() } else { p_guild }
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return CommitOutcome.Econ(coppervein.domain.EconErr.GuildMismatch {
+                        account_id: p_acct_id,
+                        expected: batch_guild,
+                        got: got_g,
+                    })
+                }
+                if acct.currency != p_curr {
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return CommitOutcome.Econ(coppervein.domain.EconErr.CurrencyMismatch {
+                        account_id: p_acct_id,
+                        expected: acct.currency.code(),
+                        got: p_curr.code(),
+                    })
+                }
+                if acct.is_frozen {
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return CommitOutcome.Econ(coppervein.domain.EconErr.AccountFrozen { account_id: p_acct_id })
+                }
+
+                let leg_key: str = "${idem_key}|${p_acct_id}|${reason}"
+                if seen_leg_keys.contains(leg_key) {
+                    st.active_tx = .None
+                    st.pending.clear()
+                    return CommitOutcome.Store(coppervein.domain.StoreErr.DuplicateIdempotencyKey { key: leg_key })
+                }
+                seen_leg_keys.insert(leg_key)
+
                 let cur_bal: i64 = staged.get(p_acct_id) ?? acct.balance_minor
                 let next_res: Result<i64, coppervein.domain.EconErr> = try {
                     coppervein.domain.checked_add_i64(cur_bal, delta)?
@@ -292,7 +346,7 @@ pub layer MemLedgerStore: LedgerStore {
                     st.pending.clear()
                     return CommitOutcome.Econ(coppervein.domain.EconErr.InsufficientFunds {
                         available: acct.balance_minor,
-                        required: -final_bal,
+                        required: safe_shortfall_i64(final_bal),
                     })
                 }
                 k = k + 1u64
@@ -305,7 +359,11 @@ pub layer MemLedgerStore: LedgerStore {
                 let acct: MemAccount = try {
                     st.accounts.get(p_acct_id)?
                 } catch {
-                    std.NotFound { .. } => return CommitOutcome.Store(coppervein.domain.StoreErr.AccountNotFound { account_id: p_acct_id }),
+                    std.NotFound { .. } => {
+                        st.active_tx = .None
+                        st.pending.clear()
+                        return CommitOutcome.Store(coppervein.domain.StoreErr.AccountNotFound { account_id: p_acct_id })
+                    }
                 }
                 let new_bal: i64 = staged.get(p_acct_id) ?? acct.balance_minor
                 st.accounts.insert(p_acct_id.clone(), MemAccount {
@@ -343,7 +401,7 @@ pub layer MemLedgerStore: LedgerStore {
     }
 
     fn rollback(move tx: coppervein.storage.TxGuard) -> () {
-        let tx_id: str = tx.tx_id.clone()
+        let tx_id: str = tx.tx_id()
         coppervein.storage.TxGuard.consume(move tx)
         std.sync.Shared.with_mutex<MemState, ()>(state, |mut st: MemState| -> () {
             if st.active_tx is .Some(cur) {
@@ -356,16 +414,33 @@ pub layer MemLedgerStore: LedgerStore {
     }
 
     fn audit_supply(guild_id: str, currency: coppervein.domain.Currency) -> i64 fails { coppervein.domain.StoreErr } {
-        std.sync.Shared.with_mutex<MemState, i64>(state, |mut st: MemState| -> i64 {
-            let sum: i64 = 0i64
+        let res: Result<i64, coppervein.domain.StoreErr> = std.sync.Shared.with_mutex<MemState, Result<i64, coppervein.domain.StoreErr>>(state, |mut st: MemState| -> Result<i64, coppervein.domain.StoreErr> {
+            let pos: uint.U128 = uint.U128.from_u64(0u64)
+            let neg: uint.U128 = uint.U128.from_u64(0u64)
             let i: u64 = 0u64
             while i < st.entries.len() {
                 if st.entries[i].guild_id == guild_id && st.entries[i].currency == currency {
-                    sum = sum + st.entries[i].amount_minor
+                    let acc_res: Result<(uint.U128, uint.U128), coppervein.domain.EconErr> = try {
+                        coppervein.domain.accum_signed_u128(pos, neg, st.entries[i].amount_minor)?
+                    }
+                    match acc_res {
+                        .Ok((np, nn)) => { pos = np; neg = nn },
+                        .Err(_) => return .Err(coppervein.domain.StoreErr.DbError { message: "audit_supply overflow" }),
+                    }
                 }
                 i = i + 1u64
             }
-            sum
+            let diff_res: Result<i64, coppervein.domain.EconErr> = try {
+                coppervein.domain.signed_diff_u128(pos, neg)?
+            }
+            match diff_res {
+                .Ok(v) => .Ok(v),
+                .Err(_) => .Err(coppervein.domain.StoreErr.DbError { message: "audit_supply diff overflow" }),
+            }
         })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
     }
 }

@@ -127,3 +127,68 @@ pub fn format_minor(currency: Currency, minor: i64) -> str {
     }
     out
 }
+
+/// Adds a signed `i64` into separate 128-bit positive and negative magnitude buckets
+/// so arbitrary-length supply audits never overflow intermediate `i64` sums.
+pub fn accum_signed_u128(pos: uint.U128, neg: uint.U128, val: i64) -> (uint.U128, uint.U128) fails { EconErr } {
+    if val >= 0i64 {
+        let next_pos: uint.U128 = try {
+            pos.checked_add(uint.U128.from_u64(val.to_u64()))?
+        } catch {
+            std.Overflow { .. } => fail EconErr.Overflow,
+        }
+        return (next_pos, neg)
+    }
+    let mag: u64 = if val == std.i64.MIN {
+        9_223_372_036_854_775_808u64
+    } else {
+        (-val).to_u64()
+    }
+    let next_neg: uint.U128 = try {
+        neg.checked_add(uint.U128.from_u64(mag))?
+    } catch {
+        std.Overflow { .. } => fail EconErr.Overflow,
+    }
+    (pos, next_neg)
+}
+
+/// Computes `pos - neg` as a checked `i64` (`0` whenever `pos == neg`).
+pub fn signed_diff_u128(pos: uint.U128, neg: uint.U128) -> i64 fails { EconErr } {
+    if pos == neg {
+        return 0i64
+    }
+    if pos.gt(neg) {
+        let diff: uint.U128 = try {
+            pos.checked_sub(neg)?
+        } catch {
+            std.Overflow { .. } => fail EconErr.Overflow,
+        }
+        let d_u64: u64 = try {
+            diff.to_u64_checked()?
+        } catch {
+            std.Overflow { .. } => fail EconErr.Overflow,
+        }
+        if d_u64 > std.i64.MAX.to_u64() {
+            fail EconErr.Overflow
+        }
+        return d_u64.to_i64()
+    }
+    let diff: uint.U128 = try {
+        neg.checked_sub(pos)?
+    } catch {
+        std.Overflow { .. } => fail EconErr.Overflow,
+    }
+    let d_u64: u64 = try {
+        diff.to_u64_checked()?
+    } catch {
+        std.Overflow { .. } => fail EconErr.Overflow,
+    }
+    if d_u64 == 9_223_372_036_854_775_808u64 {
+        return std.i64.MIN
+    }
+    if d_u64 > std.i64.MAX.to_u64() {
+        fail EconErr.Overflow
+    }
+    -(d_u64.to_i64())
+}
+

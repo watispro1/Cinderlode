@@ -9,6 +9,8 @@ pub enum EconErr {
     FeeExceedsAmount,
     InsufficientFunds { available: i64, required: i64 },
     AccountFrozen { account_id: str },
+    CurrencyMismatch { account_id: str, expected: str, got: str },
+    GuildMismatch { account_id: str, expected: str, got: str },
     UnbalancedBatch { currency_code: str, drift: i64 },
     EmptyBatch,
 }
@@ -18,6 +20,7 @@ pub enum EconErr {
 pub enum StoreErr {
     AccountNotFound { account_id: str },
     DuplicateIdempotencyKey { key: str },
+    TxAlreadyActive,
     TxNotActive,
     DbError { message: str },
 }
