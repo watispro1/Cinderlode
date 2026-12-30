@@ -21,15 +21,25 @@ TMP_DIR="$(mktemp -d)"
 CORE_PID=""
 EDGE_PID=""
 
+stop_pid() {
+  local pid="$1"
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid" 2>/dev/null || true
+        return 0
+      fi
+      sleep 0.1
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+}
+
 cleanup() {
-  if [[ -n "$EDGE_PID" ]] && kill -0 "$EDGE_PID" 2>/dev/null; then
-    kill -TERM "$EDGE_PID" 2>/dev/null || true
-    wait "$EDGE_PID" 2>/dev/null || true
-  fi
-  if [[ -n "$CORE_PID" ]] && kill -0 "$CORE_PID" 2>/dev/null; then
-    kill -TERM "$CORE_PID" 2>/dev/null || true
-    wait "$CORE_PID" 2>/dev/null || true
-  fi
+  stop_pid "$EDGE_PID"
+  stop_pid "$CORE_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -82,9 +92,15 @@ CORE_UPSTREAM="http://127.0.0.1:${CORE_PORT}" \
 "$VERIFIER_BIN" >"$TMP_DIR/edge.log" 2>&1 &
 EDGE_PID=$!
 
-# Wait for readiness on /healthz through edge -> core
+# Wait for readiness on /healthz through edge -> core (fail fast if either process died)
 READY=0
 for _ in $(seq 1 50); do
+  if ! kill -0 "$CORE_PID" 2>/dev/null || ! kill -0 "$EDGE_PID" 2>/dev/null; then
+    echo "ERROR: process exited prematurely before readiness" >&2
+    echo "--- core.log ---" >&2; cat "$TMP_DIR/core.log" >&2 || true
+    echo "--- edge.log ---" >&2; cat "$TMP_DIR/edge.log" >&2 || true
+    exit 1
+  fi
   if curl -fsS "http://127.0.0.1:${EDGE_PORT}/healthz" >"$TMP_DIR/health.out" 2>/dev/null; then
     READY=1
     break

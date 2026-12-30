@@ -21,10 +21,11 @@ import (
 )
 
 const (
-	maxBodyBytes      = 1 << 20 // 1 MiB
-	maxTimestampSkew  = 5       // seconds (±5s replay window per context.md §6.2)
-	upstreamTimeout   = 2500 * time.Millisecond
-	serverReadTimeout = 5 * time.Second
+	maxBodyBytes        = 1 << 20 // 1 MiB
+	maxTimestampSkew    = 5       // seconds (±5s replay window per context.md §6.2)
+	maxConcurrentVerify = 32      // bounds worst-case in-flight memory on low-RAM VPS
+	upstreamTimeout     = 2500 * time.Millisecond
+	serverReadTimeout   = 5 * time.Second
 )
 
 func parsePublicKey(hexKey string) (ed25519.PublicKey, error) {
@@ -43,9 +44,27 @@ func parsePublicKey(hexKey string) (ed25519.PublicKey, error) {
 
 // NewHandler builds the audited Discord Ed25519 verification and loopback proxy handler.
 func NewHandler(pubKey ed25519.PublicKey, upstream *url.URL, now func() time.Time) http.Handler {
+	return newHandlerWithOptions(pubKey, upstream, now, upstreamTimeout, maxConcurrentVerify)
+}
+
+func newHandlerWithOptions(
+	pubKey ed25519.PublicKey,
+	upstream *url.URL,
+	now func() time.Time,
+	reqTimeout time.Duration,
+	maxConcurrent int,
+) http.Handler {
 	if now == nil {
 		now = time.Now
 	}
+	if reqTimeout <= 0 {
+		reqTimeout = upstreamTimeout
+	}
+	if maxConcurrent <= 0 {
+		maxConcurrent = maxConcurrentVerify
+	}
+
+	sem := make(chan struct{}, maxConcurrent)
 
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
 	proxy.Transport = &http.Transport{
@@ -53,7 +72,8 @@ func NewHandler(pubKey ed25519.PublicKey, upstream *url.URL, now func() time.Tim
 			Timeout:   1 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ResponseHeaderTimeout: upstreamTimeout,
+		ResponseHeaderTimeout: reqTimeout,
+		IdleConnTimeout:       60 * time.Second,
 		MaxIdleConnsPerHost:   32,
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
@@ -71,7 +91,9 @@ func NewHandler(pubKey ed25519.PublicKey, upstream *url.URL, now func() time.Tim
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		proxy.ServeHTTP(w, r)
+		ctx, cancel := context.WithTimeout(r.Context(), reqTimeout)
+		defer cancel()
+		proxy.ServeHTTP(w, r.WithContext(ctx))
 	})
 
 	mux.HandleFunc("/interactions", func(w http.ResponseWriter, r *http.Request) {
@@ -104,9 +126,28 @@ func NewHandler(pubKey ed25519.PublicKey, upstream *url.URL, now func() time.Tim
 			return
 		}
 
-		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
+		if r.ContentLength > maxBodyBytes {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			http.Error(w, "too many concurrent verifications", http.StatusServiceUnavailable)
+			return
+		}
+
+		// Read directly into a single buffer prefixed with tsHeader to avoid a second 1 MiB copy.
+		var msgBuf bytes.Buffer
+		if r.ContentLength > 0 && r.ContentLength <= maxBodyBytes {
+			msgBuf.Grow(len(tsHeader) + int(r.ContentLength))
+		}
+		msgBuf.WriteString(tsHeader)
+
+		limited := http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		if _, err := io.Copy(&msgBuf, limited); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
@@ -116,18 +157,21 @@ func NewHandler(pubKey ed25519.PublicKey, upstream *url.URL, now func() time.Tim
 			return
 		}
 
-		msg := make([]byte, 0, len(tsHeader)+len(body))
-		msg = append(msg, tsHeader...)
-		msg = append(msg, body...)
+		msg := msgBuf.Bytes()
 		if !ed25519.Verify(pubKey, msg, sig) {
 			http.Error(w, "invalid request signature", http.StatusUnauthorized)
 			return
 		}
 
+		body := msg[len(tsHeader):]
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
+		r.TransferEncoding = nil
 		r.Header.Del("Transfer-Encoding")
-		proxy.ServeHTTP(w, r)
+
+		ctx, cancel := context.WithTimeout(r.Context(), reqTimeout)
+		defer cancel()
+		proxy.ServeHTTP(w, r.WithContext(ctx))
 	})
 
 	return mux

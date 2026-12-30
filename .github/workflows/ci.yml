@@ -4,9 +4,13 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   phase0-verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -23,7 +27,7 @@ jobs:
           mkdir -p "$HOME/.local/blood-${VERSION}" "$HOME/.local/bin" /tmp/blood-dl
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${VERSION}/blood-${VERSION}-linux-x86_64.tar.gz" -o "/tmp/blood-dl/blood-${VERSION}-linux-x86_64.tar.gz"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${VERSION}/SHA256SUMS.txt" -o "/tmp/blood-dl/SHA256SUMS.txt"
-          (cd /tmp/blood-dl && grep "blood-${VERSION}-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -)
+          (cd /tmp/blood-dl && grep -E "  blood-${VERSION}-linux-x86_64\.tar\.gz$" SHA256SUMS.txt | sha256sum -c -)
           tar -xzf "/tmp/blood-dl/blood-${VERSION}-linux-x86_64.tar.gz" -C "$HOME/.local/blood-${VERSION}"
           ln -sf "$HOME/.local/blood-${VERSION}/blood" "$HOME/.local/bin/blood"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -34,6 +38,17 @@ jobs:
           blood check
           blood test
           BLOOD_CPU=generic blood build --release -o ./coppervein
+
+      - name: Guard against unaudited Blood crypto/TLS in production path
+        run: |
+          if grep -rnE '(std\.crypto|pkg/tls|pkg/jwt|pkg/secp256k1)' src/; then
+            echo "ERROR: unaudited Blood crypto/TLS reference found in src/" >&2
+            exit 1
+          fi
+          if strings ./coppervein | grep -qE '(^|[^a-zA-Z0-9_])(tls|tls\.io|std\.crypto):'; then
+            echo "ERROR: unaudited Blood crypto/TLS symbol linked into ./coppervein" >&2
+            exit 1
+          fi
 
       - name: Setup Go 1.24
         uses: actions/setup-go@v5

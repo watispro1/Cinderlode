@@ -287,3 +287,167 @@ func TestHealthzPassthrough(t *testing.T) {
 		t.Fatalf("expected upstream to be called once, got %d", hits.Load())
 	}
 }
+
+func TestParsePublicKeyValidation(t *testing.T) {
+	if _, err := parsePublicKey(""); err == nil {
+		t.Fatal("expected error for empty public key")
+	}
+	if _, err := parsePublicKey("not-hex"); err == nil {
+		t.Fatal("expected error for non-hex public key")
+	}
+	if _, err := parsePublicKey(strings.Repeat("ab", 16)); err == nil {
+		t.Fatal("expected error for short public key")
+	}
+	pub, _ := testKeypair(t)
+	parsed, err := parsePublicKey(hex.EncodeToString(pub))
+	if err != nil {
+		t.Fatalf("expected valid public key to parse, got %v", err)
+	}
+	if !bytes.Equal(parsed, pub) {
+		t.Fatal("parsed public key mismatch")
+	}
+}
+
+type panicReader struct{}
+
+func (panicReader) Read([]byte) (int, error) {
+	panic("body should not be read when ContentLength exceeds maxBodyBytes")
+}
+func (panicReader) Close() error { return nil }
+
+func TestContentLengthRejectedBeforeRead(t *testing.T) {
+	pub, _ := testKeypair(t)
+	var hits atomic.Int64
+	_, upstream := newMockCore(t, &hits)
+	fixedNow := time.Unix(1_767_000_000, 0)
+	ts := strconv.FormatInt(fixedNow.Unix(), 10)
+
+	h := NewHandler(pub, upstream, func() time.Time { return fixedNow })
+	req := httptest.NewRequest(http.MethodPost, "/interactions", nil)
+	req.Body = panicReader{}
+	req.ContentLength = maxBodyBytes + 1
+	req.Header.Set("X-Signature-Ed25519", strings.Repeat("00", ed25519.SignatureSize))
+	req.Header.Set("X-Signature-Timestamp", ts)
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", rec.Code)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected upstream NOT to be called, got %d", hits.Load())
+	}
+}
+
+func TestUpstreamTimeoutReturns504(t *testing.T) {
+	pub, priv := testKeypair(t)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+
+	fixedNow := time.Unix(1_767_000_000, 0)
+	h := newHandlerWithOptions(pub, u, func() time.Time { return fixedNow }, 100*time.Millisecond, maxConcurrentVerify)
+	body := []byte(`{"type":1}`)
+	ts := strconv.FormatInt(fixedNow.Unix(), 10)
+
+	req := httptest.NewRequest(http.MethodPost, "/interactions", bytes.NewReader(body))
+	req.Header.Set("X-Signature-Ed25519", signRequest(priv, ts, body))
+	req.Header.Set("X-Signature-Timestamp", ts)
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504, got %d", rec.Code)
+	}
+}
+
+func TestUnverifiedPathsNeverReachCore(t *testing.T) {
+	pub, _ := testKeypair(t)
+	var hits atomic.Int64
+	_, upstream := newMockCore(t, &hits)
+	fixedNow := time.Unix(1_767_000_000, 0)
+	h := NewHandler(pub, upstream, func() time.Time { return fixedNow })
+
+	cases := []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodPost, "/admin", http.StatusNotFound},
+		{http.MethodGet, "/metrics", http.StatusNotFound},
+		{http.MethodPost, "/interactions/extra", http.StatusNotFound},
+		{http.MethodPost, "/healthz", http.StatusMethodNotAllowed},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s: expected %d, got %d", tc.method, tc.path, tc.want, rec.Code)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected upstream NOT to be called, got %d", hits.Load())
+	}
+}
+
+func TestConcurrencyLimitReturns503(t *testing.T) {
+	pub, priv := testKeypair(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"type":1}`))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+
+	fixedNow := time.Unix(1_767_000_000, 0)
+	h := newHandlerWithOptions(pub, u, func() time.Time { return fixedNow }, upstreamTimeout, 1)
+	body := []byte(`{"type":1}`)
+	ts := strconv.FormatInt(fixedNow.Unix(), 10)
+	sig := signRequest(priv, ts, body)
+
+	done := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/interactions", bytes.NewReader(body))
+		req.Header.Set("X-Signature-Ed25519", sig)
+		req.Header.Set("X-Signature-Timestamp", ts)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		done <- rec.Code
+	}()
+
+	<-entered
+	req2 := httptest.NewRequest(http.MethodPost, "/interactions", bytes.NewReader(body))
+	req2.Header.Set("X-Signature-Ed25519", sig)
+	req2.Header.Set("X-Signature-Timestamp", ts)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+
+	close(release)
+	firstCode := <-done
+	if firstCode != http.StatusOK {
+		t.Fatalf("expected first request 200, got %d", firstCode)
+	}
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected second concurrent request 503, got %d", rec2.Code)
+	}
+}
+
