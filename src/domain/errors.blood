@@ -1,0 +1,23 @@
+namespace coppervein.domain
+
+/// Domain-level economy and double-entry invariant errors.
+@derive(std.Eq, std.Show)
+pub enum EconErr {
+    NegativeAmount,
+    ZeroAmount,
+    Overflow,
+    FeeExceedsAmount,
+    InsufficientFunds { available: i64, required: i64 },
+    AccountFrozen { account_id: str },
+    UnbalancedBatch { currency_code: str, drift: i64 },
+    EmptyBatch,
+}
+
+/// Persistence / ledger store errors.
+@derive(std.Eq, std.Show)
+pub enum StoreErr {
+    AccountNotFound { account_id: str },
+    DuplicateIdempotencyKey { key: str },
+    TxNotActive,
+    DbError { message: str },
+}
