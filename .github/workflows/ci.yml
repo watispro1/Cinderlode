@@ -35,6 +35,7 @@ jobs:
       - name: Blood check, test, and generic release build
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
           BLOOD_CPU=generic blood build --release -o ./coppervein
