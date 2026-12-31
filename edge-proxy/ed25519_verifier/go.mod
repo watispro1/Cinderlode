@@ -1,3 +1,3 @@
-module coppervein/edge-proxy/ed25519_verifier
+module cinderlode/edge-proxy/ed25519_verifier
 
 go 1.24
