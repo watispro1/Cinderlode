@@ -1,11 +1,16 @@
-# Coppervein — Technical & Architectural Specification (`context.md`)
+# Cinderlode (formerly Coppervein) — Technical & Architectural Specification (`context.md`)
 
-**Status:** Specification-First Blueprint (Pre-Implementation) **Target Runtime Language:** Blood (`anomalyco/blood`, pinned at **`v0.0.25`**, Dec 2026 — [blood-lang.org](https://github.com/anomalyco/blood)) **Repository Disambiguation: DO NOT** confuse with [`jkindrix/blood`](https://github.com/jkindrix/blood) (a separate research compiler using `perform` / `resume` algebraic effects and `/ {Effect}` annotations). **Monetization Model:** Zero Pay-to-Win (pure skill, time, strategy, and guild coordination; cosmetic-only vault themes) **Discord Permission Posture:** Least-Privilege, **NO `Administrator` permission**
+**Status:** Active Implementation (TypeScript Core + Audited Go Edge Proxy)
+**Brand Name:** **Cinderlode** (*"Smelt deep. Trade sharp. Hold the vein."*)
+**Target Runtime Language:** TypeScript on Node.js 22+ (`better-sqlite3` WAL + `bigint`, `discord-api-types/v10`, `@discordjs/rest`) behind the audited Go 1.24 Ed25519 verifier + Caddy TLS 1.3 edge sidecar.
+**Monetization Model:** Zero Pay-to-Win (pure skill, time, strategy, and guild coordination; cosmetic-only vault themes)
+**Discord Permission Posture:** Least-Privilege, **NO `Administrator` permission**
 
+> **Runtime Pivot Note (Dec 2026):** The initial Phase 0–1 prototype validated the double-entry ledger invariants in `anomalyco/blood` v0.0.25 (preserved in git history). For long-term stability, Discord ecosystem velocity, and zero pre-alpha toolchain rewrite risk, Cinderlode Core is implemented in TypeScript (Node.js 22+) while preserving the exact integer-only (`bigint`) ledger invariants and the audited Go + Caddy edge security sidecar.
 
 ---
 
-## 0. Critical Language Reality Check & Disambiguation (`anomalyco/blood` v0.0.25)
+## 0. Historical Reference (`anomalyco/blood` v0.0.25 Prototype Notes)
 
 Before writing a single line of implementation code, every contributor and coding agent MUST adhere strictly to the verified realities of **`anomalyco/blood` v0.0.25** ([release notes](https://newreleases.io/project/github/anomalyco/blood/release/v0.0.25), [Blood deep dive](https://flaviocopes.com/blood/)).
 

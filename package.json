@@ -1,0 +1,29 @@
+{
+  "name": "cinderlode",
+  "version": "0.1.0",
+  "description": "Cinderlode — Zero pay-to-win double-entry economy Discord bot (TypeScript Core + Go Ed25519 Edge)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "vitest run",
+    "start": "node dist/index.js",
+    "register-commands": "tsx scripts/register-commands.ts"
+  },
+  "dependencies": {
+    "@discordjs/rest": "^2.4.2",
+    "better-sqlite3": "^11.8.1",
+    "discord-api-types": "^0.37.115"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.13.4",
+    "fast-check": "^3.23.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}

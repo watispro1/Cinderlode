@@ -1,12 +1,12 @@
-# Coppervein Edge Security Sidecar — TLS 1.3 Termination (Caddy)
+# Cinderlode Edge Security Sidecar — TLS 1.3 Termination (Caddy)
 # Terminates external HTTPS and forwards only /interactions and /healthz to
-# the local audited ed25519_verifier sidecar (never directly to Blood Core).
+# the local audited ed25519_verifier sidecar (never directly to Cinderlode Core).
 #
 # Required env:
-#   COPPERVEIN_DOMAIN   — public hostname (e.g. bot.example.com)
+#   CINDERLODE_DOMAIN   — public hostname (e.g. bot.example.com)
 #   EDGE_VERIFIER_ADDR  — local verifier bind (default 127.0.0.1:8081)
 
-{$COPPERVEIN_DOMAIN:localhost} {
+{$CINDERLODE_DOMAIN:localhost} {
 	tls {
 		protocols tls1.3
 	}
