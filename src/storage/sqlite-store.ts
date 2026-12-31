@@ -147,8 +147,12 @@ export class SqliteLedgerStore {
   }
 
   public ping(): boolean {
-    const row = this.db.prepare('SELECT 1 AS ok').get() as { ok: bigint } | undefined;
-    return row?.ok === 1n;
+    try {
+      const row = this.db.prepare('SELECT 1 AS ok').get() as { ok: bigint } | undefined;
+      return row?.ok === 1n;
+    } catch {
+      return false;
+    }
   }
 
   public ensureAccount(
@@ -246,10 +250,12 @@ export class SqliteLedgerStore {
     };
   }
 
-  public getCachedResponse(idempotencyKey: string): string | null {
+  public getCachedResponse(idempotencyKey: string, guildId: string, nowMs: number): string | null {
     const row = this.db
-      .prepare('SELECT response_json FROM idempotency_keys WHERE idempotency_key = ?')
-      .get(idempotencyKey) as { response_json: string | null } | undefined;
+      .prepare(
+        'SELECT response_json FROM idempotency_keys WHERE idempotency_key = ? AND guild_id = ? AND expires_at_ms > ?',
+      )
+      .get(idempotencyKey, guildId, BigInt(nowMs)) as { response_json: string | null } | undefined;
     return row?.response_json ?? null;
   }
 
@@ -269,9 +275,33 @@ export class SqliteLedgerStore {
          ON CONFLICT(idempotency_key) DO UPDATE SET
            command_name = excluded.command_name,
            status = 'completed',
-           response_json = excluded.response_json`,
+           response_json = excluded.response_json,
+           expires_at_ms = excluded.expires_at_ms`,
       )
       .run(idempotencyKey, guildId, commandName, responseJson, now, now + 86_400_000n);
+  }
+
+  /**
+   * Executes a mutating command and persists its cached response in a SINGLE `BEGIN IMMEDIATE`
+   * SQLite transaction so ledger mutations and `idempotency_keys` commit or roll back atomically.
+   */
+  public runIdempotentCommand(
+    idempotencyKey: string,
+    guildId: string,
+    commandName: string,
+    nowMs: number,
+    execute: () => string,
+  ): string {
+    const run = this.db.transaction(() => {
+      const cached = this.getCachedResponse(idempotencyKey, guildId, nowMs);
+      if (cached !== null) {
+        return cached;
+      }
+      const responseJson = execute();
+      this.saveCachedResponse(idempotencyKey, guildId, commandName, responseJson, nowMs);
+      return responseJson;
+    });
+    return run.immediate();
   }
 
   /**
@@ -289,11 +319,42 @@ export class SqliteLedgerStore {
     return sum;
   }
 
-  private hasLedgerIdempotency(idempotencyKey: string): boolean {
+  private hasLedgerIdempotency(idempotencyKey: string, guildId: string): boolean {
     const row = this.db
-      .prepare('SELECT 1 AS found FROM ledger_entries WHERE idempotency_key = ? LIMIT 1')
-      .get(idempotencyKey);
+      .prepare('SELECT 1 AS found FROM ledger_entries WHERE idempotency_key = ? AND guild_id = ? LIMIT 1')
+      .get(idempotencyKey, guildId);
     return row !== undefined;
+  }
+
+  private assertAccountValidInTx(
+    accountId: string,
+    expectedGuildId: string,
+    expectedCurrency: Currency,
+  ): AccountRow {
+    const acct = this.db
+      .prepare(
+        'SELECT account_id, guild_id, account_kind, currency_code, balance_minor, is_frozen FROM accounts WHERE account_id = ?',
+      )
+      .get(accountId) as AccountRow | undefined;
+    if (!acct) {
+      throw new StoreError('AccountNotFound', `Account not found: ${accountId}`);
+    }
+    if (acct.guild_id !== expectedGuildId) {
+      throw new EconError(
+        'GuildMismatch',
+        `Account ${accountId} belongs to guild ${acct.guild_id}, expected ${expectedGuildId}.`,
+      );
+    }
+    if (acct.currency_code !== expectedCurrency) {
+      throw new EconError(
+        'CurrencyMismatch',
+        `Account ${accountId} is ${acct.currency_code}, cannot post ${expectedCurrency}.`,
+      );
+    }
+    if (acct.is_frozen !== 0n) {
+      throw new EconError('AccountFrozen', `Account ${accountId} is frozen.`);
+    }
+    return acct;
   }
 
   private getProgressionRow(guildId: string, userId: string, nowMs: number): ProgressionRow {
@@ -336,7 +397,7 @@ export class SqliteLedgerStore {
     idempotencyKey: string,
     nowMs: number,
   ): boolean {
-    if (this.hasLedgerIdempotency(idempotencyKey)) {
+    if (this.hasLedgerIdempotency(idempotencyKey, guildId)) {
       return false;
     }
     validateLegs(legs);
@@ -430,15 +491,19 @@ export class SqliteLedgerStore {
     const sinkAcct = `g:${params.guildId}:system:sink_burn:${params.currency}`;
 
     const run = this.db.transaction(() => {
-      if (this.hasLedgerIdempotency(params.idempotencyKey)) {
+      if (this.hasLedgerIdempotency(params.idempotencyKey, params.guildId)) {
         return;
       }
-      // Enforce available >= gross even on self-transfers
-      const fromBal = this.balance(params.fromAccountId);
-      if (fromBal < params.amountMinor) {
+      // Validate guild, currency, and frozen status BEFORE checking balance
+      const fromAcct = this.assertAccountValidInTx(
+        params.fromAccountId,
+        params.guildId,
+        params.currency,
+      );
+      if (fromAcct.balance_minor < params.amountMinor) {
         throw new EconError(
           'InsufficientFunds',
-          `Insufficient balance (available=${fromBal.toString()}, required=${params.amountMinor.toString()}).`,
+          `Insufficient balance (available=${fromAcct.balance_minor.toString()}, required=${params.amountMinor.toString()}).`,
         );
       }
       const legs: LedgerLeg[] = [
@@ -556,11 +621,13 @@ export class SqliteLedgerStore {
     const run = this.db.transaction(() => {
       const prog = this.getProgressionRow(guildId, userId, nowMs);
       cap = vaultCapacity(Number(prog.vault_tier));
-      if (this.hasLedgerIdempotency(idempotencyKey)) {
+      if (this.hasLedgerIdempotency(idempotencyKey, guildId)) {
         return;
       }
-      const walletBal = this.balance(ids.shdWallet);
-      const bankBal = this.balance(ids.shdBank);
+      const walletAcct = this.assertAccountValidInTx(ids.shdWallet, guildId, 'SHD');
+      const bankAcct = this.assertAccountValidInTx(ids.shdBank, guildId, 'SHD');
+      const walletBal = walletAcct.balance_minor;
+      const bankBal = bankAcct.balance_minor;
       const headroom = cap > bankBal ? cap - bankBal : 0n;
 
       if (amount === 'all') {
@@ -614,10 +681,12 @@ export class SqliteLedgerStore {
     const ids = this.ensureUserAccounts(guildId, userId, nowMs);
     let movedMinor = 0n;
     const run = this.db.transaction(() => {
-      if (this.hasLedgerIdempotency(idempotencyKey)) {
+      if (this.hasLedgerIdempotency(idempotencyKey, guildId)) {
         return;
       }
-      const bankBal = this.balance(ids.shdBank);
+      const bankAcct = this.assertAccountValidInTx(ids.shdBank, guildId, 'SHD');
+      this.assertAccountValidInTx(ids.shdWallet, guildId, 'SHD');
+      const bankBal = bankAcct.balance_minor;
       if (amount === 'all') {
         if (bankBal <= 0n) {
           throw new EconError('InsufficientFunds', 'Your bank vault is empty.');

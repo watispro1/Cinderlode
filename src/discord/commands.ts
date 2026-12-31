@@ -300,25 +300,18 @@ export function dispatchCommand(
   nowMs: number,
   rngInt: (max: number) => number,
 ): string {
-  if (MUTATING_COMMANDS.has(ctx.commandName)) {
-    const cached = store.getCachedResponse(ctx.interactionId);
-    if (cached !== null) {
-      return cached;
-    }
-  }
-
-  let response: APIInteractionResponse;
-  let succeeded = false;
   try {
-    response = executeCommand(ctx, store, nowMs, rngInt);
-    succeeded = true;
+    if (MUTATING_COMMANDS.has(ctx.commandName)) {
+      return store.runIdempotentCommand(
+        ctx.interactionId,
+        ctx.guildId,
+        ctx.commandName,
+        nowMs,
+        () => JSON.stringify(executeCommand(ctx, store, nowMs, rngInt)),
+      );
+    }
+    return JSON.stringify(executeCommand(ctx, store, nowMs, rngInt));
   } catch (err) {
-    response = formatError(err);
+    return JSON.stringify(formatError(err));
   }
-
-  const body = JSON.stringify(response);
-  if (succeeded && MUTATING_COMMANDS.has(ctx.commandName)) {
-    store.saveCachedResponse(ctx.interactionId, ctx.guildId, ctx.commandName, body, nowMs);
-  }
-  return body;
 }

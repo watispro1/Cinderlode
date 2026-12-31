@@ -56,51 +56,57 @@ export function createCoreServer(
   opts: CoreServerOptions = {},
 ): Server {
   return http.createServer(async (req, res) => {
-    const urlPath = (req.url ?? '/').split('?')[0];
+    try {
+      const urlPath = (req.url ?? '/').split('?')[0];
 
-    if (urlPath === '/healthz') {
-      if (req.method !== 'GET') {
-        sendJson(res, 405, JSON.stringify({ error: 'method not allowed' }));
-        return;
-      }
-      if (!store.ping()) {
-        sendJson(res, 503, JSON.stringify({ status: 'unhealthy' }));
-        return;
-      }
-      sendJson(res, 200, JSON.stringify({ status: 'ok' }));
-      return;
-    }
-
-    if (urlPath === '/interactions') {
-      if (req.method !== 'POST') {
-        sendJson(res, 405, JSON.stringify({ error: 'method not allowed' }));
-        return;
-      }
-      let raw: string;
-      try {
-        raw = await readBody(req, MAX_BODY_BYTES);
-      } catch (err) {
-        if (err instanceof Error && err.message === 'BODY_TOO_LARGE') {
-          sendJson(res, 413, JSON.stringify({ error: 'request body too large' }));
+      if (urlPath === '/healthz') {
+        if (req.method !== 'GET') {
+          sendJson(res, 405, JSON.stringify({ error: 'method not allowed' }));
           return;
         }
-        sendJson(res, 400, JSON.stringify({ error: 'failed to read body' }));
+        if (!store.ping()) {
+          sendJson(res, 503, JSON.stringify({ status: 'unhealthy' }));
+          return;
+        }
+        sendJson(res, 200, JSON.stringify({ status: 'ok' }));
         return;
       }
 
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        sendJson(res, 400, JSON.stringify({ error: 'invalid json' }));
+      if (urlPath === '/interactions') {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, JSON.stringify({ error: 'method not allowed' }));
+          return;
+        }
+        let raw: string;
+        try {
+          raw = await readBody(req, MAX_BODY_BYTES);
+        } catch (err) {
+          if (err instanceof Error && err.message === 'BODY_TOO_LARGE') {
+            sendJson(res, 413, JSON.stringify({ error: 'request body too large' }));
+            return;
+          }
+          sendJson(res, 400, JSON.stringify({ error: 'failed to read body' }));
+          return;
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          sendJson(res, 400, JSON.stringify({ error: 'invalid json' }));
+          return;
+        }
+
+        const result = handleInteraction(parsed, store, opts.nowMs, opts.rngInt);
+        sendJson(res, result.status, result.body);
         return;
       }
 
-      const result = handleInteraction(parsed, store, opts.nowMs, opts.rngInt);
-      sendJson(res, result.status, result.body);
-      return;
+      sendJson(res, 404, JSON.stringify({ error: 'not found' }));
+    } catch {
+      if (!res.headersSent) {
+        sendJson(res, 500, JSON.stringify({ error: 'internal server error' }));
+      }
     }
-
-    sendJson(res, 404, JSON.stringify({ error: 'not found' }));
   });
 }

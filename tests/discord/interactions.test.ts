@@ -47,4 +47,35 @@ describe('Cinderlode Core loopback HTTP server', () => {
     const notFound = await fetch(`${base}/unknown`);
     expect(notFound.status).toBe(404);
   });
+
+  it('handles DB errors gracefully without unhandled promise rejections', async () => {
+    const store = SqliteLedgerStore.open(':memory:');
+    const server = createCoreServer(store);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    // Close DB while server is running to simulate storage failure
+    store.close();
+
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    const health = await fetch(`${base}/healthz`);
+    expect(health.status).toBe(503);
+
+    const daily = await fetch(`${base}/interactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'ix-db-err',
+        type: 2,
+        guild_id: 'g1',
+        member: { user: { id: 'alice' }, permissions: '0' },
+        data: { name: 'daily', type: 1 },
+      }),
+    });
+    expect(daily.status).toBe(200);
+    const body = (await daily.json()) as { data?: { embeds?: Array<{ title?: string }> } };
+    expect(body.data?.embeds?.[0]?.title).toContain('Error');
+  });
 });

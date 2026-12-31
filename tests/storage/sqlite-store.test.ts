@@ -195,12 +195,64 @@ describe('SqliteLedgerStore & migrations', () => {
     expect(wd.movedMinor).toBe(5_000n);
     expect(store.balance(ids.shdWallet)).toBe(5_000n);
 
-    // Cached webhook response round-trip
+    // Cached webhook response round-trip (guild-scoped & expiry-checked)
     store.saveCachedResponse('ix-1', 'g:1', 'daily', '{"type":4}', now);
-    expect(store.getCachedResponse('ix-1')).toBe('{"type":4}');
-    expect(store.getCachedResponse('ix-missing')).toBeNull();
+    expect(store.getCachedResponse('ix-1', 'g:1', now)).toBe('{"type":4}');
+    expect(store.getCachedResponse('ix-1', 'g:2', now)).toBeNull(); // cross-guild isolation
+    expect(store.getCachedResponse('ix-1', 'g:1', now + 86_400_001)).toBeNull(); // expired
+    expect(store.getCachedResponse('ix-missing', 'g:1', now)).toBeNull();
 
     expect(store.auditSupply('g:1', 'SHD')).toBe(0n);
+    store.close();
+  });
+
+  it('validates guild, currency, and frozen status before checking balance on transfer/deposit/withdraw', () => {
+    const store = SqliteLedgerStore.open(':memory:');
+    const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+    const g1Alice = store.ensureUserAccounts('g:1', 'alice', now);
+    const g1Bob = store.ensureUserAccounts('g:1', 'bob', now);
+    const g2Carol = store.ensureUserAccounts('g:2', 'carol', now);
+
+    // Foreign-guild fromAccountId with 0 balance must fail GuildMismatch, NOT InsufficientFunds
+    expect(() =>
+      store.transferAtomic({
+        guildId: 'g:1',
+        fromAccountId: g2Carol.shdWallet,
+        toAccountId: g1Bob.shdWallet,
+        currency: 'SHD',
+        amountMinor: 1_000n,
+        feeBps: 0,
+        actorUserId: 'carol',
+        idempotencyKey: 'tx-foreign-from',
+        nowMs: now,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'GuildMismatch' }));
+
+    // Wrong-currency fromAccountId with 0 balance must fail CurrencyMismatch, NOT InsufficientFunds
+    expect(() =>
+      store.transferAtomic({
+        guildId: 'g:1',
+        fromAccountId: g1Alice.blnWallet,
+        toAccountId: g1Bob.shdWallet,
+        currency: 'SHD',
+        amountMinor: 1_000n,
+        feeBps: 0,
+        actorUserId: 'alice',
+        idempotencyKey: 'tx-wrong-curr-from',
+        nowMs: now,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'CurrencyMismatch' }));
+
+    // Frozen empty wallet on deposit/withdraw must fail AccountFrozen, NOT InsufficientFunds
+    store.setFrozen(g1Alice.shdWallet, true, now);
+    expect(() => store.depositAtomic('g:1', 'alice', 'all', 'dep-frozen', now)).toThrowError(
+      expect.objectContaining({ code: 'AccountFrozen' }),
+    );
+    store.setFrozen(g1Alice.shdBank, true, now);
+    expect(() => store.withdrawAtomic('g:1', 'alice', 'all', 'wd-frozen', now)).toThrowError(
+      expect.objectContaining({ code: 'AccountFrozen' }),
+    );
+
     store.close();
   });
 });
