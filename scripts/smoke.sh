@@ -2,14 +2,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CORE_BIN="${CORE_BIN:-$ROOT_DIR/coppervein}"
+CORE_ENTRY="${CORE_ENTRY:-$ROOT_DIR/dist/index.js}"
 VERIFIER_BIN="${VERIFIER_BIN:-$ROOT_DIR/edge-proxy/ed25519_verifier/ed25519_verifier}"
 
 CORE_PORT="${CORE_PORT:-18080}"
 EDGE_PORT="${EDGE_PORT:-18081}"
 
-if [[ ! -x "$CORE_BIN" ]]; then
-  echo "ERROR: Core binary not found or not executable: $CORE_BIN" >&2
+if [[ ! -f "$CORE_ENTRY" ]]; then
+  echo "ERROR: Core dist entrypoint not found: $CORE_ENTRY (run npm run build)" >&2
   exit 1
 fi
 if [[ ! -x "$VERIFIER_BIN" ]]; then
@@ -44,7 +44,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Generate an ephemeral Ed25519 keypair + valid/stale signed PING requests using Go stdlib.
+DAILY_BODY='{"id":"smoke-daily-1","type":2,"guild_id":"g-smoke","member":{"user":{"id":"u-smoke","username":"miner"},"permissions":"0"},"data":{"id":"c1","name":"daily","type":1}}'
+
+# Generate an ephemeral Ed25519 keypair + signed PING and /daily requests using Go stdlib.
 cat > "$TMP_DIR/sign.go" << 'EOF'
 package main
 
@@ -70,20 +72,24 @@ func main() {
 		os.Exit(1)
 	}
 	now := time.Now().Unix()
-	body := `{"type":1}`
+	pingBody := `{"type":1}`
+	dailyBody := os.Args[1]
 	tsValid := strconv.FormatInt(now, 10)
 	tsStale := strconv.FormatInt(now-30, 10)
 	fmt.Printf("PUB_HEX=%s\n", hex.EncodeToString(pub))
 	fmt.Printf("TS_VALID=%s\n", tsValid)
-	fmt.Printf("SIG_VALID=%s\n", sign(priv, tsValid, body))
+	fmt.Printf("SIG_PING=%s\n", sign(priv, tsValid, pingBody))
+	fmt.Printf("SIG_DAILY=%s\n", sign(priv, tsValid, dailyBody))
 	fmt.Printf("TS_STALE=%s\n", tsStale)
-	fmt.Printf("SIG_STALE=%s\n", sign(priv, tsStale, body))
+	fmt.Printf("SIG_STALE=%s\n", sign(priv, tsStale, pingBody))
 }
 EOF
 
-eval "$(go run "$TMP_DIR/sign.go")"
+eval "$(go run "$TMP_DIR/sign.go" "$DAILY_BODY")"
 
-INTERNAL_BIND="127.0.0.1:${CORE_PORT}" "$CORE_BIN" >"$TMP_DIR/core.log" 2>&1 &
+INTERNAL_BIND="127.0.0.1:${CORE_PORT}" \
+DB_URL="$TMP_DIR/cinderlode-smoke.db" \
+node "$CORE_ENTRY" >"$TMP_DIR/core.log" 2>&1 &
 CORE_PID=$!
 
 DISCORD_PUBLIC_KEY="$PUB_HEX" \
@@ -154,7 +160,7 @@ PING_CODE="$(curl -s -o "$TMP_DIR/ping.out" -w '%{http_code}' \
   -X POST "http://127.0.0.1:${EDGE_PORT}/interactions" \
   -H 'Content-Type: application/json' \
   -H "X-Signature-Timestamp: ${TS_VALID}" \
-  -H "X-Signature-Ed25519: ${SIG_VALID}" \
+  -H "X-Signature-Ed25519: ${SIG_PING}" \
   --data '{"type":1}')"
 END_NS="$(date +%s%N)"
 ELAPSED_MS=$(( (END_NS - START_NS) / 1000000 ))
@@ -170,8 +176,36 @@ if (( ELAPSED_MS >= 100 )); then
 fi
 echo "PASS: valid Discord PING -> 200 $PING_BODY in ${ELAPSED_MS}ms (< 100ms)"
 
-# 4. Graceful SIGTERM shutdown on Coppervein Core
+# 4. Valid Ed25519-signed /daily + duplicate webhook replay must return identical cached response
+DAILY_CODE_1="$(curl -s -o "$TMP_DIR/daily1.out" -w '%{http_code}' \
+  -X POST "http://127.0.0.1:${EDGE_PORT}/interactions" \
+  -H 'Content-Type: application/json' \
+  -H "X-Signature-Timestamp: ${TS_VALID}" \
+  -H "X-Signature-Ed25519: ${SIG_DAILY}" \
+  --data "$DAILY_BODY")"
+DAILY_CODE_2="$(curl -s -o "$TMP_DIR/daily2.out" -w '%{http_code}' \
+  -X POST "http://127.0.0.1:${EDGE_PORT}/interactions" \
+  -H 'Content-Type: application/json' \
+  -H "X-Signature-Timestamp: ${TS_VALID}" \
+  -H "X-Signature-Ed25519: ${SIG_DAILY}" \
+  --data "$DAILY_BODY")"
+
+if [[ "$DAILY_CODE_1" != "200" || "$DAILY_CODE_2" != "200" ]]; then
+  echo "FAIL: expected 200 on /daily + replay, got $DAILY_CODE_1 / $DAILY_CODE_2" >&2
+  exit 1
+fi
+if ! diff -q "$TMP_DIR/daily1.out" "$TMP_DIR/daily2.out" >/dev/null; then
+  echo "FAIL: duplicate /daily webhook replay did not return identical cached response" >&2
+  exit 1
+fi
+if ! grep -q "Daily Stipend Claimed" "$TMP_DIR/daily1.out"; then
+  echo "FAIL: unexpected /daily response: $(cat "$TMP_DIR/daily1.out")" >&2
+  exit 1
+fi
+echo "PASS: valid /daily + duplicate webhook replay -> identical 200 cached response"
+
+# 5. Graceful SIGTERM shutdown on Cinderlode Core
 kill -TERM "$CORE_PID"
 wait "$CORE_PID"
 CORE_PID=""
-echo "PASS: Coppervein Core exited 0 on SIGTERM"
+echo "PASS: Cinderlode Core exited 0 on SIGTERM"

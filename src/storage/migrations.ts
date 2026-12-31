@@ -1,35 +1,6 @@
-namespace coppervein.storage
+import type Database from 'better-sqlite3';
 
-priv fn exec_ddl(mut db: bsqlite.Database, sql: str) -> () needs { std.sys.Fs } fails { coppervein.domain.StoreErr } {
-    try {
-        let _ = db.exec(sql)?
-    } catch {
-        e => fail coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) },
-    }
-}
-
-/// Applies portable Coppervein SQL schema migrations (context.md §4) idempotently
-/// and enables SQLite WAL mode + foreign-key enforcement.
-pub fn migrate_bsqlite(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { coppervein.domain.StoreErr } {
-    exec_ddl(mut db, "PRAGMA journal_mode = WAL;")?
-    exec_ddl(mut db, "PRAGMA foreign_keys = ON;")?
-
-    exec_ddl(mut db, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms BIGINT NOT NULL);")?
-
-    let check_rs: bsqlite.RowSet = try {
-        db.query("SELECT version FROM schema_migrations WHERE version = 1;")?
-    } catch {
-        e => fail coppervein.domain.StoreErr.DbError { message: bsqlite.error_text(e) },
-    }
-    if check_rs.len() > 0u64 {
-        return
-    }
-
-    exec_ddl(mut db, "BEGIN IMMEDIATE;")?
-
-    let mig_res: Result<(), coppervein.domain.StoreErr> = try {
-        // 1. ACCOUNTS
-        exec_ddl(mut db, r#"
+const MIGRATION_1_SQL = `
 CREATE TABLE IF NOT EXISTS accounts (
     account_id      TEXT PRIMARY KEY,
     guild_id        TEXT NOT NULL,
@@ -44,11 +15,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     updated_at_ms   BIGINT NOT NULL,
     CHECK (account_kind = 'system_mint' OR balance_minor >= 0)
 );
-"#)?
-        exec_ddl(mut db, "CREATE INDEX IF NOT EXISTS idx_accounts_guild_user ON accounts (guild_id, owner_user_id);")?
+CREATE INDEX IF NOT EXISTS idx_accounts_guild_user ON accounts (guild_id, owner_user_id);
 
-        // 2. LEDGER_ENTRIES
-        exec_ddl(mut db, r#"
 CREATE TABLE IF NOT EXISTS ledger_entries (
     entry_id        TEXT PRIMARY KEY,
     tx_id           TEXT NOT NULL,
@@ -61,13 +29,10 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     idempotency_key TEXT NOT NULL,
     created_at_ms   BIGINT NOT NULL
 );
-"#)?
-        exec_ddl(mut db, "CREATE INDEX IF NOT EXISTS idx_ledger_tx ON ledger_entries (tx_id);")?
-        exec_ddl(mut db, "CREATE INDEX IF NOT EXISTS idx_ledger_account_time ON ledger_entries (account_id, created_at_ms DESC);")?
-        exec_ddl(mut db, "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_idem_account ON ledger_entries (idempotency_key, account_id, reason_code);")?
+CREATE INDEX IF NOT EXISTS idx_ledger_tx ON ledger_entries (tx_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_account_time ON ledger_entries (account_id, created_at_ms DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_idem_account ON ledger_entries (idempotency_key, account_id, reason_code);
 
-        // 3. INVENTORIES
-        exec_ddl(mut db, r#"
 CREATE TABLE IF NOT EXISTS inventories (
     guild_id        TEXT NOT NULL,
     user_id         TEXT NOT NULL,
@@ -78,10 +43,7 @@ CREATE TABLE IF NOT EXISTS inventories (
     updated_at_ms   BIGINT NOT NULL,
     PRIMARY KEY (guild_id, user_id, item_code)
 );
-"#)?
 
-        // 4. MARKET_ORDERS
-        exec_ddl(mut db, r#"
 CREATE TABLE IF NOT EXISTS market_orders (
     order_id        TEXT PRIMARY KEY,
     guild_id        TEXT NOT NULL,
@@ -96,11 +58,8 @@ CREATE TABLE IF NOT EXISTS market_orders (
     created_at_ms   BIGINT NOT NULL,
     updated_at_ms   BIGINT NOT NULL
 );
-"#)?
-        exec_ddl(mut db, "CREATE INDEX IF NOT EXISTS idx_orders_book ON market_orders (guild_id, pair, side, status, price_minor, created_at_ms);")?
+CREATE INDEX IF NOT EXISTS idx_orders_book ON market_orders (guild_id, pair, side, status, price_minor, created_at_ms);
 
-        // 5. JOBS_AND_STREAKS
-        exec_ddl(mut db, r#"
 CREATE TABLE IF NOT EXISTS jobs_and_streaks (
     guild_id            TEXT NOT NULL,
     user_id             TEXT NOT NULL,
@@ -114,12 +73,10 @@ CREATE TABLE IF NOT EXISTS jobs_and_streaks (
     stamina_updated_ms  BIGINT NOT NULL,
     rob_shield_enabled  INTEGER NOT NULL DEFAULT 0,
     shield_changed_ms   BIGINT NOT NULL DEFAULT 0,
+    vault_tier          INTEGER NOT NULL DEFAULT 1 CHECK (vault_tier BETWEEN 1 AND 20),
     PRIMARY KEY (guild_id, user_id)
 );
-"#)?
 
-        // 6. GUILDS & SYNDICATE_MEMBERS
-        exec_ddl(mut db, r#"
 CREATE TABLE IF NOT EXISTS guilds (
     syndicate_id    TEXT PRIMARY KEY,
     guild_id        TEXT NOT NULL,
@@ -130,8 +87,7 @@ CREATE TABLE IF NOT EXISTS guilds (
     created_at_ms   BIGINT NOT NULL,
     UNIQUE (guild_id, name)
 );
-"#)?
-        exec_ddl(mut db, r#"
+
 CREATE TABLE IF NOT EXISTS syndicate_members (
     syndicate_id    TEXT NOT NULL REFERENCES guilds(syndicate_id),
     user_id         TEXT NOT NULL,
@@ -139,10 +95,7 @@ CREATE TABLE IF NOT EXISTS syndicate_members (
     joined_at_ms    BIGINT NOT NULL,
     PRIMARY KEY (syndicate_id, user_id)
 );
-"#)?
 
-        // 7. GUILD_CONFIG
-        exec_ddl(mut db, r#"
 CREATE TABLE IF NOT EXISTS guild_config (
     guild_id                TEXT PRIMARY KEY,
     maker_fee_bps           INTEGER NOT NULL DEFAULT 50 CHECK (maker_fee_bps BETWEEN 0 AND 500),
@@ -154,10 +107,7 @@ CREATE TABLE IF NOT EXISTS guild_config (
     audit_channel_id        TEXT,
     updated_at_ms           BIGINT NOT NULL
 );
-"#)?
 
-        // 8. AUDIT_LOG
-        exec_ddl(mut db, r#"
 CREATE TABLE IF NOT EXISTS audit_log (
     audit_id        TEXT PRIMARY KEY,
     guild_id        TEXT NOT NULL,
@@ -167,11 +117,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail_json     TEXT NOT NULL,
     created_at_ms   BIGINT NOT NULL
 );
-"#)?
-        exec_ddl(mut db, "CREATE INDEX IF NOT EXISTS idx_audit_guild_time ON audit_log (guild_id, created_at_ms DESC);")?
+CREATE INDEX IF NOT EXISTS idx_audit_guild_time ON audit_log (guild_id, created_at_ms DESC);
 
-        // 9. IDEMPOTENCY_KEYS
-        exec_ddl(mut db, r#"
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     idempotency_key TEXT PRIMARY KEY,
     guild_id        TEXT NOT NULL,
@@ -181,15 +128,31 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at_ms   BIGINT NOT NULL,
     expires_at_ms   BIGINT NOT NULL
 );
-"#)?
-        exec_ddl(mut db, "CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys (expires_at_ms);")?
+CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys (expires_at_ms);
+`;
 
-        exec_ddl(mut db, "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 0);")?
-        exec_ddl(mut db, "COMMIT;")?
-    }
+export function migrateSqlite(db: Database.Database): void {
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
 
-    if mig_res is .Err(e) {
-        try { let _ = db.exec("ROLLBACK;")? } catch { _ => () }
-        fail e
-    }
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms BIGINT NOT NULL);',
+  );
+
+  const row = db
+    .prepare('SELECT version FROM schema_migrations WHERE version = 1')
+    .get();
+  if (row) {
+    return;
+  }
+
+  const applyV1 = db.transaction(() => {
+    db.exec(MIGRATION_1_SQL);
+    db.prepare('INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)').run(
+      1,
+      BigInt(Date.now()),
+    );
+  });
+  applyV1.immediate();
 }

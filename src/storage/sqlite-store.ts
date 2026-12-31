@@ -1,0 +1,819 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { type Currency, type FeeSplit, splitFee } from '../domain/currency.js';
+import {
+  type DailyOutcome,
+  computeDaily,
+  utcDayYYYYMMDD,
+  vaultCapacity,
+} from '../domain/economy.js';
+import { EconError, StoreError } from '../domain/errors.js';
+import {
+  type AccountKind,
+  type LedgerLeg,
+  allowsNegativeBalance,
+  validateLegs,
+} from '../domain/ledger.js';
+import {
+  MAX_STAMINA,
+  type MineOutcome,
+  computeMine,
+} from '../domain/mining.js';
+import { migrateSqlite } from './migrations.js';
+
+export interface UserAccountIds {
+  readonly shdMint: string;
+  readonly shdSink: string;
+  readonly blnMint: string;
+  readonly blnSink: string;
+  readonly shdWallet: string;
+  readonly shdBank: string;
+  readonly shdEscrow: string;
+  readonly blnWallet: string;
+  readonly blnEscrow: string;
+}
+
+export function accountIds(guildId: string, userId: string): UserAccountIds {
+  return {
+    shdMint: `g:${guildId}:system:faucet_mint:SHD`,
+    shdSink: `g:${guildId}:system:sink_burn:SHD`,
+    blnMint: `g:${guildId}:system:faucet_mint:BLN`,
+    blnSink: `g:${guildId}:system:sink_burn:BLN`,
+    shdWallet: `g:${guildId}:u:${userId}:wallet:SHD`,
+    shdBank: `g:${guildId}:u:${userId}:bank:SHD`,
+    shdEscrow: `g:${guildId}:u:${userId}:escrow:SHD`,
+    blnWallet: `g:${guildId}:u:${userId}:wallet:BLN`,
+    blnEscrow: `g:${guildId}:u:${userId}:escrow:BLN`,
+  };
+}
+
+export interface InventoryItem {
+  readonly itemCode: string;
+  readonly quantity: bigint;
+}
+
+export interface UserSnapshot {
+  readonly shdWallet: bigint;
+  readonly shdBank: bigint;
+  readonly shdEscrow: bigint;
+  readonly blnWallet: bigint;
+  readonly blnEscrow: bigint;
+  readonly vaultTier: number;
+  readonly vaultCap: bigint;
+  readonly inventory: readonly InventoryItem[];
+}
+
+export interface TransferParams {
+  readonly guildId: string;
+  readonly fromAccountId: string;
+  readonly toAccountId: string;
+  readonly currency: Currency;
+  readonly amountMinor: bigint;
+  readonly feeBps: number;
+  readonly actorUserId: string | null;
+  readonly idempotencyKey: string;
+  readonly nowMs: number;
+}
+
+export interface MintParams {
+  readonly guildId: string;
+  readonly toAccountId: string;
+  readonly currency: Currency;
+  readonly amountMinor: bigint;
+  readonly reasonCode: string;
+  readonly actorUserId: string | null;
+  readonly idempotencyKey: string;
+  readonly nowMs: number;
+}
+
+export interface BurnParams {
+  readonly guildId: string;
+  readonly fromAccountId: string;
+  readonly currency: Currency;
+  readonly amountMinor: bigint;
+  readonly reasonCode: string;
+  readonly actorUserId: string | null;
+  readonly idempotencyKey: string;
+  readonly nowMs: number;
+}
+
+interface AccountRow {
+  account_id: string;
+  guild_id: string;
+  account_kind: AccountKind;
+  currency_code: Currency;
+  balance_minor: bigint;
+  is_frozen: bigint;
+}
+
+interface ProgressionRow {
+  daily_streak: bigint;
+  last_daily_day_utc: bigint | null;
+  vein_stamina: bigint;
+  pickaxe_heat: bigint;
+  stamina_updated_ms: bigint;
+  vault_tier: bigint;
+}
+
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+
+function assertFitsI64(v: bigint): void {
+  if (v < I64_MIN || v > I64_MAX) {
+    throw new EconError('Overflow', 'Balance exceeds signed 64-bit integer range.');
+  }
+}
+
+export class SqliteLedgerStore {
+  private readonly db: Database.Database;
+
+  private constructor(db: Database.Database) {
+    this.db = db;
+  }
+
+  public static open(dbPath: string): SqliteLedgerStore {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    const db = new Database(dbPath);
+    migrateSqlite(db);
+    db.defaultSafeIntegers(true);
+    return new SqliteLedgerStore(db);
+  }
+
+  public close(): void {
+    this.db.close();
+  }
+
+  public ping(): boolean {
+    try {
+      const row = this.db.prepare('SELECT 1 AS ok').get() as { ok: bigint } | undefined;
+      return row?.ok === 1n;
+    } catch {
+      return false;
+    }
+  }
+
+  public ensureAccount(
+    guildId: string,
+    accountId: string,
+    ownerUserId: string | null,
+    kind: AccountKind,
+    currency: Currency,
+    nowMs: number,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO accounts
+         (account_id, guild_id, owner_user_id, account_kind, currency_code, balance_minor, is_frozen, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, 0, 0, ?)`,
+      )
+      .run(accountId, guildId, ownerUserId, kind, currency, BigInt(nowMs));
+  }
+
+  public ensureUserAccounts(guildId: string, userId: string, nowMs: number): UserAccountIds {
+    const ids = accountIds(guildId, userId);
+    const run = this.db.transaction(() => {
+      this.ensureAccount(guildId, ids.shdMint, null, 'system_mint', 'SHD', nowMs);
+      this.ensureAccount(guildId, ids.shdSink, null, 'system_sink', 'SHD', nowMs);
+      this.ensureAccount(guildId, ids.blnMint, null, 'system_mint', 'BLN', nowMs);
+      this.ensureAccount(guildId, ids.blnSink, null, 'system_sink', 'BLN', nowMs);
+      this.ensureAccount(guildId, ids.shdWallet, userId, 'wallet', 'SHD', nowMs);
+      this.ensureAccount(guildId, ids.shdBank, userId, 'bank', 'SHD', nowMs);
+      this.ensureAccount(guildId, ids.shdEscrow, userId, 'escrow', 'SHD', nowMs);
+      this.ensureAccount(guildId, ids.blnWallet, userId, 'wallet', 'BLN', nowMs);
+      this.ensureAccount(guildId, ids.blnEscrow, userId, 'escrow', 'BLN', nowMs);
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO jobs_and_streaks
+           (guild_id, user_id, stamina_updated_ms)
+           VALUES (?, ?, ?)`,
+        )
+        .run(guildId, userId, BigInt(nowMs));
+    });
+    run.immediate();
+    return ids;
+  }
+
+  public balance(accountId: string): bigint {
+    const row = this.db
+      .prepare('SELECT balance_minor FROM accounts WHERE account_id = ?')
+      .get(accountId) as { balance_minor: bigint } | undefined;
+    if (!row) {
+      throw new StoreError('AccountNotFound', `Account not found: ${accountId}`);
+    }
+    return row.balance_minor;
+  }
+
+  public isFrozen(accountId: string): boolean {
+    const row = this.db
+      .prepare('SELECT is_frozen FROM accounts WHERE account_id = ?')
+      .get(accountId) as { is_frozen: bigint } | undefined;
+    if (!row) {
+      throw new StoreError('AccountNotFound', `Account not found: ${accountId}`);
+    }
+    return row.is_frozen !== 0n;
+  }
+
+  public setFrozen(accountId: string, frozen: boolean, nowMs: number): void {
+    const info = this.db
+      .prepare('UPDATE accounts SET is_frozen = ?, updated_at_ms = ? WHERE account_id = ?')
+      .run(frozen ? 1n : 0n, BigInt(nowMs), accountId);
+    if (info.changes === 0) {
+      throw new StoreError('AccountNotFound', `Account not found: ${accountId}`);
+    }
+  }
+
+  public getInventory(guildId: string, userId: string): InventoryItem[] {
+    const rows = this.db
+      .prepare(
+        'SELECT item_code, quantity FROM inventories WHERE guild_id = ? AND user_id = ? AND quantity > 0 ORDER BY item_code ASC',
+      )
+      .all(guildId, userId) as Array<{ item_code: string; quantity: bigint }>;
+    return rows.map((r) => ({ itemCode: r.item_code, quantity: r.quantity }));
+  }
+
+  public getUserSnapshot(guildId: string, userId: string, nowMs: number): UserSnapshot {
+    const ids = this.ensureUserAccounts(guildId, userId, nowMs);
+    const prog = this.getProgressionRow(guildId, userId, nowMs);
+    const vaultTier = Number(prog.vault_tier);
+    return {
+      shdWallet: this.balance(ids.shdWallet),
+      shdBank: this.balance(ids.shdBank),
+      shdEscrow: this.balance(ids.shdEscrow),
+      blnWallet: this.balance(ids.blnWallet),
+      blnEscrow: this.balance(ids.blnEscrow),
+      vaultTier,
+      vaultCap: vaultCapacity(vaultTier),
+      inventory: this.getInventory(guildId, userId),
+    };
+  }
+
+  public getCachedResponse(idempotencyKey: string, guildId: string, nowMs: number): string | null {
+    const row = this.db
+      .prepare(
+        'SELECT response_json FROM idempotency_keys WHERE idempotency_key = ? AND guild_id = ? AND expires_at_ms > ?',
+      )
+      .get(idempotencyKey, guildId, BigInt(nowMs)) as { response_json: string | null } | undefined;
+    return row?.response_json ?? null;
+  }
+
+  public saveCachedResponse(
+    idempotencyKey: string,
+    guildId: string,
+    commandName: string,
+    responseJson: string,
+    nowMs: number,
+  ): void {
+    const now = BigInt(nowMs);
+    this.db
+      .prepare(
+        `INSERT INTO idempotency_keys
+         (idempotency_key, guild_id, command_name, status, response_json, created_at_ms, expires_at_ms)
+         VALUES (?, ?, ?, 'completed', ?, ?, ?)
+         ON CONFLICT(idempotency_key) DO UPDATE SET
+           command_name = excluded.command_name,
+           status = 'completed',
+           response_json = excluded.response_json,
+           expires_at_ms = excluded.expires_at_ms`,
+      )
+      .run(idempotencyKey, guildId, commandName, responseJson, now, now + 86_400_000n);
+  }
+
+  /**
+   * Executes a mutating command and persists its cached response in a SINGLE `BEGIN IMMEDIATE`
+   * SQLite transaction so ledger mutations and `idempotency_keys` commit or roll back atomically.
+   */
+  public runIdempotentCommand(
+    idempotencyKey: string,
+    guildId: string,
+    commandName: string,
+    nowMs: number,
+    execute: () => string,
+  ): string {
+    const run = this.db.transaction(() => {
+      const cached = this.getCachedResponse(idempotencyKey, guildId, nowMs);
+      if (cached !== null) {
+        return cached;
+      }
+      const responseJson = execute();
+      this.saveCachedResponse(idempotencyKey, guildId, commandName, responseJson, nowMs);
+      return responseJson;
+    });
+    return run.immediate();
+  }
+
+  /**
+   * Exact bigint sum of all ledger_entries for `(guildId, currency)`.
+   * Avoids SQLite's `SUM()` REAL float promotion on extreme sums.
+   */
+  public auditSupply(guildId: string, currency: Currency): bigint {
+    const stmt = this.db.prepare(
+      'SELECT amount_minor FROM ledger_entries WHERE guild_id = ? AND currency_code = ?',
+    );
+    let sum = 0n;
+    for (const row of stmt.iterate(guildId, currency) as IterableIterator<{ amount_minor: bigint }>) {
+      sum += row.amount_minor;
+    }
+    return sum;
+  }
+
+  private hasLedgerIdempotency(idempotencyKey: string, guildId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 AS found FROM ledger_entries WHERE idempotency_key = ? AND guild_id = ? LIMIT 1')
+      .get(idempotencyKey, guildId);
+    return row !== undefined;
+  }
+
+  private assertAccountValidInTx(
+    accountId: string,
+    expectedGuildId: string,
+    expectedCurrency: Currency,
+  ): AccountRow {
+    const acct = this.db
+      .prepare(
+        'SELECT account_id, guild_id, account_kind, currency_code, balance_minor, is_frozen FROM accounts WHERE account_id = ?',
+      )
+      .get(accountId) as AccountRow | undefined;
+    if (!acct) {
+      throw new StoreError('AccountNotFound', `Account not found: ${accountId}`);
+    }
+    if (acct.guild_id !== expectedGuildId) {
+      throw new EconError(
+        'GuildMismatch',
+        `Account ${accountId} belongs to guild ${acct.guild_id}, expected ${expectedGuildId}.`,
+      );
+    }
+    if (acct.currency_code !== expectedCurrency) {
+      throw new EconError(
+        'CurrencyMismatch',
+        `Account ${accountId} is ${acct.currency_code}, cannot post ${expectedCurrency}.`,
+      );
+    }
+    if (acct.is_frozen !== 0n) {
+      throw new EconError('AccountFrozen', `Account ${accountId} is frozen.`);
+    }
+    return acct;
+  }
+
+  private getProgressionRow(guildId: string, userId: string, nowMs: number): ProgressionRow {
+    const row = this.db
+      .prepare(
+        `SELECT daily_streak, last_daily_day_utc, vein_stamina, pickaxe_heat, stamina_updated_ms, vault_tier
+         FROM jobs_and_streaks WHERE guild_id = ? AND user_id = ?`,
+      )
+      .get(guildId, userId) as ProgressionRow | undefined;
+    if (row) {
+      return row;
+    }
+    this.db
+      .prepare(
+        'INSERT INTO jobs_and_streaks (guild_id, user_id, stamina_updated_ms) VALUES (?, ?, ?)',
+      )
+      .run(guildId, userId, BigInt(nowMs));
+    return {
+      daily_streak: 0n,
+      last_daily_day_utc: null,
+      vein_stamina: BigInt(MAX_STAMINA),
+      pickaxe_heat: 0n,
+      stamina_updated_ms: BigInt(nowMs),
+      vault_tier: 1n,
+    };
+  }
+
+  /**
+   * Core atomic double-entry posting inside an already-open `BEGIN IMMEDIATE` transaction.
+   * Enforces:
+   * - `validateLegs(legs)` (SUM === 0n per currency, >= 2 legs, no 0n legs)
+   * - Account existence, currency match, guild match, and unfrozen status
+   * - Signed 64-bit bounds and non-negative non-mint balances
+   * - Idempotent skip if `idempotencyKey` was already committed to `ledger_entries`
+   */
+  private postBalancedLegsInTx(
+    guildId: string,
+    legs: readonly LedgerLeg[],
+    actorUserId: string | null,
+    idempotencyKey: string,
+    nowMs: number,
+  ): boolean {
+    if (this.hasLedgerIdempotency(idempotencyKey, guildId)) {
+      return false;
+    }
+    validateLegs(legs);
+
+    const accounts = new Map<string, AccountRow>();
+    const staged = new Map<string, bigint>();
+    const selectAcct = this.db.prepare(
+      'SELECT account_id, guild_id, account_kind, currency_code, balance_minor, is_frozen FROM accounts WHERE account_id = ?',
+    );
+
+    for (const leg of legs) {
+      let acct = accounts.get(leg.accountId);
+      if (!acct) {
+        acct = selectAcct.get(leg.accountId) as AccountRow | undefined;
+        if (!acct) {
+          throw new StoreError('AccountNotFound', `Account not found: ${leg.accountId}`);
+        }
+        accounts.set(leg.accountId, acct);
+        staged.set(leg.accountId, acct.balance_minor);
+      }
+      if (acct.guild_id !== guildId) {
+        throw new EconError(
+          'GuildMismatch',
+          `Account ${leg.accountId} belongs to guild ${acct.guild_id}, expected ${guildId}.`,
+        );
+      }
+      if (acct.currency_code !== leg.currency) {
+        throw new EconError(
+          'CurrencyMismatch',
+          `Account ${leg.accountId} is ${acct.currency_code}, cannot post ${leg.currency}.`,
+        );
+      }
+      if (acct.is_frozen !== 0n) {
+        throw new EconError('AccountFrozen', `Account ${leg.accountId} is frozen.`);
+      }
+      const nextBal = (staged.get(leg.accountId) ?? 0n) + leg.amountMinor;
+      assertFitsI64(nextBal);
+      staged.set(leg.accountId, nextBal);
+    }
+
+    for (const [acctId, finalBal] of staged.entries()) {
+      const acct = accounts.get(acctId)!;
+      if (!allowsNegativeBalance(acct.account_kind) && finalBal < 0n) {
+        throw new EconError(
+          'InsufficientFunds',
+          `Insufficient balance on ${acctId} (available=${acct.balance_minor.toString()}).`,
+        );
+      }
+    }
+
+    const now = BigInt(nowMs);
+    const updateAcct = this.db.prepare(
+      'UPDATE accounts SET balance_minor = ?, updated_at_ms = ? WHERE account_id = ?',
+    );
+    for (const [acctId, newBal] of staged.entries()) {
+      updateAcct.run(newBal, now, acctId);
+    }
+
+    const txId = `tx-${idempotencyKey}`;
+    const insertEntry = this.db.prepare(
+      `INSERT INTO ledger_entries
+       (entry_id, tx_id, guild_id, account_id, currency_code, amount_minor, reason_code, actor_user_id, idempotency_key, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 0; i < legs.length; i++) {
+      const leg = legs[i]!;
+      insertEntry.run(
+        `${txId}-${i}`,
+        txId,
+        guildId,
+        leg.accountId,
+        leg.currency,
+        leg.amountMinor,
+        leg.reasonCode,
+        actorUserId,
+        idempotencyKey,
+        now,
+      );
+    }
+    return true;
+  }
+
+  public transferAtomic(params: TransferParams): FeeSplit {
+    if (params.amountMinor <= 0n) {
+      throw new EconError(
+        params.amountMinor === 0n ? 'ZeroAmount' : 'NegativeAmount',
+        'Transfer amount must be positive.',
+      );
+    }
+    const split = splitFee(params.amountMinor, params.feeBps);
+    const sinkAcct = `g:${params.guildId}:system:sink_burn:${params.currency}`;
+
+    const run = this.db.transaction(() => {
+      if (this.hasLedgerIdempotency(params.idempotencyKey, params.guildId)) {
+        return;
+      }
+      // Validate guild, currency, and frozen status BEFORE checking balance
+      const fromAcct = this.assertAccountValidInTx(
+        params.fromAccountId,
+        params.guildId,
+        params.currency,
+      );
+      if (fromAcct.balance_minor < params.amountMinor) {
+        throw new EconError(
+          'InsufficientFunds',
+          `Insufficient balance (available=${fromAcct.balance_minor.toString()}, required=${params.amountMinor.toString()}).`,
+        );
+      }
+      const legs: LedgerLeg[] = [
+        {
+          accountId: params.fromAccountId,
+          currency: params.currency,
+          amountMinor: -params.amountMinor,
+          reasonCode: 'transfer_out',
+        },
+      ];
+      if (split.netMinor > 0n) {
+        legs.push({
+          accountId: params.toAccountId,
+          currency: params.currency,
+          amountMinor: split.netMinor,
+          reasonCode: 'transfer_in',
+        });
+      }
+      if (split.feeMinor > 0n) {
+        legs.push({
+          accountId: sinkAcct,
+          currency: params.currency,
+          amountMinor: split.feeMinor,
+          reasonCode: 'transfer_fee',
+        });
+      }
+      this.postBalancedLegsInTx(
+        params.guildId,
+        legs,
+        params.actorUserId,
+        params.idempotencyKey,
+        params.nowMs,
+      );
+    });
+    run.immediate();
+    return split;
+  }
+
+  public mintAtomic(params: MintParams): void {
+    if (params.amountMinor <= 0n) {
+      throw new EconError(
+        params.amountMinor === 0n ? 'ZeroAmount' : 'NegativeAmount',
+        'Mint amount must be positive.',
+      );
+    }
+    const mintAcct = `g:${params.guildId}:system:faucet_mint:${params.currency}`;
+    const run = this.db.transaction(() => {
+      this.postBalancedLegsInTx(
+        params.guildId,
+        [
+          {
+            accountId: mintAcct,
+            currency: params.currency,
+            amountMinor: -params.amountMinor,
+            reasonCode: `${params.reasonCode}_mint`,
+          },
+          {
+            accountId: params.toAccountId,
+            currency: params.currency,
+            amountMinor: params.amountMinor,
+            reasonCode: params.reasonCode,
+          },
+        ],
+        params.actorUserId,
+        params.idempotencyKey,
+        params.nowMs,
+      );
+    });
+    run.immediate();
+  }
+
+  public burnAtomic(params: BurnParams): void {
+    if (params.amountMinor <= 0n) {
+      throw new EconError(
+        params.amountMinor === 0n ? 'ZeroAmount' : 'NegativeAmount',
+        'Burn amount must be positive.',
+      );
+    }
+    const sinkAcct = `g:${params.guildId}:system:sink_burn:${params.currency}`;
+    const run = this.db.transaction(() => {
+      this.postBalancedLegsInTx(
+        params.guildId,
+        [
+          {
+            accountId: params.fromAccountId,
+            currency: params.currency,
+            amountMinor: -params.amountMinor,
+            reasonCode: params.reasonCode,
+          },
+          {
+            accountId: sinkAcct,
+            currency: params.currency,
+            amountMinor: params.amountMinor,
+            reasonCode: `${params.reasonCode}_burn`,
+          },
+        ],
+        params.actorUserId,
+        params.idempotencyKey,
+        params.nowMs,
+      );
+    });
+    run.immediate();
+  }
+
+  public depositAtomic(
+    guildId: string,
+    userId: string,
+    amount: bigint | 'all',
+    idempotencyKey: string,
+    nowMs: number,
+  ): { movedMinor: bigint; newWallet: bigint; newBank: bigint; vaultCap: bigint } {
+    const ids = this.ensureUserAccounts(guildId, userId, nowMs);
+    let movedMinor = 0n;
+    let cap = 0n;
+    const run = this.db.transaction(() => {
+      const prog = this.getProgressionRow(guildId, userId, nowMs);
+      cap = vaultCapacity(Number(prog.vault_tier));
+      if (this.hasLedgerIdempotency(idempotencyKey, guildId)) {
+        return;
+      }
+      const walletAcct = this.assertAccountValidInTx(ids.shdWallet, guildId, 'SHD');
+      const bankAcct = this.assertAccountValidInTx(ids.shdBank, guildId, 'SHD');
+      const walletBal = walletAcct.balance_minor;
+      const bankBal = bankAcct.balance_minor;
+      const headroom = cap > bankBal ? cap - bankBal : 0n;
+
+      if (amount === 'all') {
+        if (walletBal <= 0n) {
+          throw new EconError('InsufficientFunds', 'Your wallet is empty.');
+        }
+        if (headroom <= 0n) {
+          throw new EconError('VaultCapacityExceeded', 'Your bank vault is already at full capacity.');
+        }
+        movedMinor = walletBal < headroom ? walletBal : headroom;
+      } else {
+        if (amount <= 0n) {
+          throw new EconError('InvalidAmount', 'Deposit amount must be positive.');
+        }
+        if (amount > walletBal) {
+          throw new EconError('InsufficientFunds', 'Insufficient Shards in wallet.');
+        }
+        if (bankBal + amount > cap) {
+          throw new EconError('VaultCapacityExceeded', 'Deposit exceeds bank vault capacity.');
+        }
+        movedMinor = amount;
+      }
+
+      this.postBalancedLegsInTx(
+        guildId,
+        [
+          { accountId: ids.shdWallet, currency: 'SHD', amountMinor: -movedMinor, reasonCode: 'deposit_out' },
+          { accountId: ids.shdBank, currency: 'SHD', amountMinor: movedMinor, reasonCode: 'deposit_in' },
+        ],
+        userId,
+        idempotencyKey,
+        nowMs,
+      );
+    });
+    run.immediate();
+    return {
+      movedMinor,
+      newWallet: this.balance(ids.shdWallet),
+      newBank: this.balance(ids.shdBank),
+      vaultCap: cap,
+    };
+  }
+
+  public withdrawAtomic(
+    guildId: string,
+    userId: string,
+    amount: bigint | 'all',
+    idempotencyKey: string,
+    nowMs: number,
+  ): { movedMinor: bigint; newWallet: bigint; newBank: bigint } {
+    const ids = this.ensureUserAccounts(guildId, userId, nowMs);
+    let movedMinor = 0n;
+    const run = this.db.transaction(() => {
+      if (this.hasLedgerIdempotency(idempotencyKey, guildId)) {
+        return;
+      }
+      const bankAcct = this.assertAccountValidInTx(ids.shdBank, guildId, 'SHD');
+      this.assertAccountValidInTx(ids.shdWallet, guildId, 'SHD');
+      const bankBal = bankAcct.balance_minor;
+      if (amount === 'all') {
+        if (bankBal <= 0n) {
+          throw new EconError('InsufficientFunds', 'Your bank vault is empty.');
+        }
+        movedMinor = bankBal;
+      } else {
+        if (amount <= 0n) {
+          throw new EconError('InvalidAmount', 'Withdraw amount must be positive.');
+        }
+        if (amount > bankBal) {
+          throw new EconError('InsufficientFunds', 'Insufficient Shards in bank vault.');
+        }
+        movedMinor = amount;
+      }
+
+      this.postBalancedLegsInTx(
+        guildId,
+        [
+          { accountId: ids.shdBank, currency: 'SHD', amountMinor: -movedMinor, reasonCode: 'withdraw_out' },
+          { accountId: ids.shdWallet, currency: 'SHD', amountMinor: movedMinor, reasonCode: 'withdraw_in' },
+        ],
+        userId,
+        idempotencyKey,
+        nowMs,
+      );
+    });
+    run.immediate();
+    return {
+      movedMinor,
+      newWallet: this.balance(ids.shdWallet),
+      newBank: this.balance(ids.shdBank),
+    };
+  }
+
+  public claimDailyAtomic(
+    guildId: string,
+    userId: string,
+    idempotencyKey: string,
+    nowMs: number,
+  ): DailyOutcome & { newWallet: bigint } {
+    const ids = this.ensureUserAccounts(guildId, userId, nowMs);
+    let outcome!: DailyOutcome;
+    const run = this.db.transaction(() => {
+      const prog = this.getProgressionRow(guildId, userId, nowMs);
+      const today = utcDayYYYYMMDD(nowMs);
+      const prevDay = prog.last_daily_day_utc === null ? null : Number(prog.last_daily_day_utc);
+      outcome = computeDaily(prevDay, today, Number(prog.daily_streak));
+
+      const posted = this.postBalancedLegsInTx(
+        guildId,
+        [
+          { accountId: ids.shdMint, currency: 'SHD', amountMinor: -outcome.rewardMinor, reasonCode: 'daily_mint' },
+          { accountId: ids.shdWallet, currency: 'SHD', amountMinor: outcome.rewardMinor, reasonCode: 'daily' },
+        ],
+        userId,
+        idempotencyKey,
+        nowMs,
+      );
+      if (posted) {
+        this.db
+          .prepare(
+            'UPDATE jobs_and_streaks SET daily_streak = ?, last_daily_day_utc = ? WHERE guild_id = ? AND user_id = ?',
+          )
+          .run(BigInt(outcome.newStreak), BigInt(today), guildId, userId);
+      }
+    });
+    run.immediate();
+    return { ...outcome, newWallet: this.balance(ids.shdWallet) };
+  }
+
+  public mineAtomic(
+    guildId: string,
+    userId: string,
+    depth: number,
+    idempotencyKey: string,
+    nowMs: number,
+    roll: number,
+  ): MineOutcome & { newWallet: bigint } {
+    const ids = this.ensureUserAccounts(guildId, userId, nowMs);
+    let outcome!: MineOutcome;
+    const run = this.db.transaction(() => {
+      const prog = this.getProgressionRow(guildId, userId, nowMs);
+      outcome = computeMine({
+        depth,
+        stamina: Number(prog.vein_stamina),
+        heat: Number(prog.pickaxe_heat),
+        lastUpdatedMs: Number(prog.stamina_updated_ms),
+        nowMs,
+        roll,
+      });
+
+      const posted = this.postBalancedLegsInTx(
+        guildId,
+        [
+          { accountId: ids.shdMint, currency: 'SHD', amountMinor: -outcome.shardYieldMinor, reasonCode: 'mine_mint' },
+          { accountId: ids.shdWallet, currency: 'SHD', amountMinor: outcome.shardYieldMinor, reasonCode: 'mine' },
+        ],
+        userId,
+        idempotencyKey,
+        nowMs,
+      );
+      if (posted) {
+        this.db
+          .prepare(
+            `UPDATE jobs_and_streaks
+             SET vein_stamina = ?, pickaxe_heat = ?, stamina_updated_ms = ?
+             WHERE guild_id = ? AND user_id = ?`,
+          )
+          .run(
+            BigInt(outcome.newStamina),
+            BigInt(outcome.newHeat),
+            BigInt(nowMs),
+            guildId,
+            userId,
+          );
+        this.db
+          .prepare(
+            `INSERT INTO inventories (guild_id, user_id, item_code, quantity, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(guild_id, user_id, item_code) DO UPDATE SET
+               quantity = quantity + excluded.quantity,
+               updated_at_ms = excluded.updated_at_ms`,
+          )
+          .run(guildId, userId, outcome.oreCode, outcome.oreQty, BigInt(nowMs));
+      }
+    });
+    run.immediate();
+    return { ...outcome, newWallet: this.balance(ids.shdWallet) };
+  }
+}

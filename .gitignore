@@ -1,6 +1,9 @@
 .superpowers/
-.blood-cache/
-target/
-coppervein
+node_modules/
+dist/
+data/
+*.db
+*.db-wal
+*.db-shm
 edge-proxy/ed25519_verifier/ed25519_verifier
 *.exe

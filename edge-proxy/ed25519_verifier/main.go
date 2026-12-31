@@ -216,7 +216,7 @@ func main() {
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	log.Printf("coppervein ed25519_verifier listening on %s -> %s", bindAddr, upstream.String())
+	log.Printf("cinderlode ed25519_verifier listening on %s -> %s", bindAddr, upstream.String())
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
