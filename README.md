@@ -37,16 +37,49 @@ npm run build
 bash scripts/smoke.sh
 ```
 
-## Deploying a Private Test Instance (Single VPS)
+## Deploying a Private Test Instance
 
-### 1. Create the Discord Application (Least-Privilege)
+### Option A: X Systems Hosting (or any single-container Node.js Panel) — Recommended for Fast Launch
+
+Gateway mode connects outbound to Discord (`GatewayIntentBits.Guilds` only — zero privileged intents, zero `Administrator`, no public domain or open ports required) and automatically registers all 7 commands on startup.
+
+1. **Create the Discord Application:**
+   - In the [Discord Developer Portal](https://discord.com/developers/applications), create **Cinderlode**.
+   - Under **Bot**, create/copy your **Bot Token** (`DISCORD_BOT_TOKEN`). Leave **Interactions Endpoint URL** blank (that is only for HTTP mode).
+   - Under **OAuth2 → URL Generator**, select `bot` and `applications.commands` (never `Administrator`), then invite it to your private test server.
+2. **Configure X Systems Hosting (Node.js 22+):**
+   - Set **Node.js version** to **22** in your panel's Startup settings.
+   - Connect/clone `https://github.com/watispro1/Cinderlode` (branch `main`).
+   - Create a `.env` file in the root directory (or set environment variables in the panel):
+     ```env
+     DISCORD_BOT_TOKEN=your_bot_token_here
+     DISCORD_DEV_GUILD_ID=your_private_test_server_id
+     DB_URL=./data/cinderlode.db
+     ```
+   - Build & start:
+     ```bash
+     npm ci
+     npm run build
+     npm start
+     ```
+   - On startup, you should see:
+     ```text
+     cinderlode gateway logged in as Cinderlode#0000 (db=./data/cinderlode.db)
+     cinderlode registered 7 commands (guild <your_server_id>)
+     ```
+
+---
+
+### Option B: Single VPS with Docker Compose (HTTP Interactions + Go Ed25519 Edge)
+
+#### 1. Create the Discord Application (Least-Privilege)
 
 1. In the [Discord Developer Portal](https://discord.com/developers/applications), create a new application named **Cinderlode**.
 2. Copy **Application ID** (`DISCORD_APP_ID`), **Public Key** (`DISCORD_PUBLIC_KEY`), and create a **Bot Token** (`DISCORD_BOT_TOKEN`).
 3. Under **OAuth2 → URL Generator**, select only `applications.commands` (and `bot` if you want the bot user present in the server). **Never grant `Administrator`.**
 4. Invite the app to your private test server.
 
-### 2. Configure Environment & Start the Stack
+#### 2. Configure Environment & Start the Stack
 
 Point an `A`/`AAAA` DNS record for your domain (e.g. `bot.example.com`) at your VPS, ensure ports `80` and `443` are open, then:
 
