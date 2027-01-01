@@ -39,15 +39,15 @@ bash scripts/smoke.sh
 
 ## Deploying a Private Test Instance
 
-### Option A: X Systems Hosting (or any single-container Node.js Panel) — Recommended for Fast Launch
+### Option A: FadeHost / Node.js Bot Panel (Built on `@watispro1/lumenkit`) — Recommended for Fast Launch
 
-Gateway mode connects outbound to Discord (`GatewayIntentBits.Guilds` only — zero privileged intents, zero `Administrator`, no public domain or open ports required) and automatically registers all 7 commands on startup.
+Cinderlode's Gateway runner (`src/gateway.ts`) is built on [`@watispro1/lumenkit`](https://github.com/watispro1/LumenKit) (`createLumen`, `createCinderlodePlugin`, `deployCommands`), connecting outbound with `GatewayIntentBits.Guilds` only (zero privileged intents, zero `Administrator`, no public domain or open ports required).
 
 1. **Create the Discord Application:**
    - In the [Discord Developer Portal](https://discord.com/developers/applications), create **Cinderlode**.
    - Under **Bot**, create/copy your **Bot Token** (`DISCORD_BOT_TOKEN`). Leave **Interactions Endpoint URL** blank (that is only for HTTP mode).
    - Under **OAuth2 → URL Generator**, select `bot` and `applications.commands` (never `Administrator`), then invite it to your private test server.
-2. **Configure X Systems Hosting (Node.js 22+):**
+2. **Configure FadeHost (or any Node.js 22+ Panel):**
    - Set **Node.js version** to **22** in your panel's Startup settings.
    - Connect/clone `https://github.com/watispro1/Cinderlode` (branch `main`).
    - Create a `.env` file in the root directory (or set environment variables in the panel):
@@ -62,11 +62,13 @@ Gateway mode connects outbound to Discord (`GatewayIntentBits.Guilds` only — z
      npm run build
      npm start
      ```
-   - On startup, you should see:
+   - On startup, LumenKit logs in and deploys all 7 commands automatically:
      ```text
-     cinderlode gateway logged in as Cinderlode#0000 (db=./data/cinderlode.db)
-     cinderlode registered 7 commands (guild <your_server_id>)
+     cinderlode (LumenKit) logged in as Cinderlode#0000 (db=./data/cinderlode.db)
+     cinderlode deployed 7 commands via LumenKit (guild <your_server_id>)
      ```
+
+You can also mount `createCinderlodePlugin({ store })` from `src/plugins/cinderlode-plugin.ts` directly inside any other `@watispro1/lumenkit` host bot.
 
 ---
 

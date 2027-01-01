@@ -1,9 +1,7 @@
 import fs from 'node:fs';
-import { REST } from '@discordjs/rest';
-import { Routes } from 'discord-api-types/v10';
+import { createLumen, deployCommands } from '@watispro1/lumenkit';
 import { Client, Events, GatewayIntentBits } from 'discord.js';
-import { COMMAND_DEFINITIONS } from './discord/commands.js';
-import { handleGatewaySlashInteraction } from './discord/gateway-handler.js';
+import { createCinderlodePlugin } from './plugins/cinderlode-plugin.js';
 import { SqliteLedgerStore } from './storage/sqlite-store.js';
 
 /**
@@ -52,43 +50,44 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
+const lumen = createLumen(client);
+await lumen.register(createCinderlodePlugin({ store }));
+
 client.once(Events.ClientReady, async (readyClient) => {
-  console.log(`cinderlode gateway logged in as ${readyClient.user.tag} (db=${dbUrl})`);
+  console.log(`cinderlode (LumenKit) logged in as ${readyClient.user.tag} (db=${dbUrl})`);
 
   if (!autoRegister) {
     return;
   }
-  const appId = process.env['DISCORD_APP_ID']?.trim() || readyClient.application.id;
+  const applicationId = process.env['DISCORD_APP_ID']?.trim() || readyClient.application.id;
   try {
-    const rest = new REST({ version: '10' }).setToken(token);
-    const route = devGuildId
-      ? Routes.applicationGuildCommands(appId, devGuildId)
-      : Routes.applicationCommands(appId);
-    await rest.put(route, { body: COMMAND_DEFINITIONS });
+    const res = await deployCommands(lumen, {
+      token,
+      applicationId,
+      ...(devGuildId ? { guildId: devGuildId } : {}),
+    });
     console.log(
-      `cinderlode registered ${COMMAND_DEFINITIONS.length} commands (${devGuildId ? `guild ${devGuildId}` : 'global'})`,
+      `cinderlode deployed ${res.count} commands via LumenKit (${res.scope}${res.guildId ? ` ${res.guildId}` : ''})`,
     );
   } catch (err) {
-    console.error('cinderlode command auto-registration failed:', err);
+    console.error('cinderlode LumenKit command deployment failed:', err);
   }
-});
-
-client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand()) {
-    return;
-  }
-  await handleGatewaySlashInteraction(interaction, store);
 });
 
 let shuttingDown = false;
 function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`cinderlode gateway received ${signal}, shutting down...`);
-  void client.destroy().finally(() => {
-    store.close();
-    process.exit(0);
-  });
+  console.log(`cinderlode (LumenKit) received ${signal}, shutting down...`);
+  void lumen
+    .detach()
+    .catch((err: unknown) => console.error('cinderlode lumen detach error:', err))
+    .finally(() => {
+      void client.destroy().finally(() => {
+        store.close();
+        process.exit(0);
+      });
+    });
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
