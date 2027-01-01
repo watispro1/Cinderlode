@@ -1,0 +1,110 @@
+import { createLumen } from '@watispro1/lumenkit';
+import {
+  createMockClient,
+  createMockSlashInteraction,
+  createSilentLogger,
+} from '@watispro1/lumenkit/testing';
+import { PermissionFlagsBits } from 'discord.js';
+import { describe, expect, it } from 'vitest';
+import { COLORS } from '../../src/discord/embeds.js';
+import {
+  LEDGER_STORE_SERVICE,
+  createCinderlodePlugin,
+} from '../../src/plugins/cinderlode-plugin.js';
+import { SqliteLedgerStore, accountIds } from '../../src/storage/sqlite-store.js';
+
+describe('Cinderlode @watispro1/lumenkit plugin', () => {
+  it('registers all 7 commands, enforces LumenKit guards, and executes economy loop offline', async () => {
+    const store = SqliteLedgerStore.open(':memory:');
+    const now = Date.UTC(2027, 0, 1, 12, 0, 0);
+    const client = createMockClient({ ready: true });
+    const lumen = createLumen(client, { logger: createSilentLogger() });
+
+    try {
+      await lumen.register(
+        createCinderlodePlugin({
+          store,
+          nowMs: () => now,
+          rngInt: () => 0,
+        }),
+      );
+
+      // 1. All 7 slash commands exposed for LumenKit deployCommands()
+      const payloads = lumen.getSlashCommandPayloads();
+      expect(payloads.map((p) => p.name)).toEqual([
+        'balance',
+        'daily',
+        'mine',
+        'deposit',
+        'withdraw',
+        'transfer',
+        'audit-supply',
+      ]);
+
+      // Service token registered in LumenKit container
+      expect(lumen.getService(LEDGER_STORE_SERVICE)).toBe(store);
+
+      const aliceIds = accountIds('guild-1', 'alice');
+      const bobIds = accountIds('guild-1', 'bob');
+
+      // 2. Plugin-level guildOnly() guard blocks DMs
+      const dm = createMockSlashInteraction('daily', {
+        guildId: null,
+        userId: 'alice',
+      });
+      await lumen.handleInteraction(dm.interaction);
+      expect(dm.replies.length).toBeGreaterThan(0);
+      expect(() => store.balance(aliceIds.shdWallet)).toThrowError('Account not found');
+
+      // 3. /daily mints 100.00 SHD
+      const daily = createMockSlashInteraction('daily', {
+        guildId: 'guild-1',
+        userId: 'alice',
+      });
+      await lumen.handleInteraction(daily.interaction);
+      expect(daily.replies).toHaveLength(1);
+      expect(store.balance(aliceIds.shdWallet)).toBe(10_000n);
+
+      // 4. /transfer 10.00 SHD burns 1% (0.10 SHD) to sink and sends 9.90 SHD to bob
+      const xfer = createMockSlashInteraction('transfer', {
+        guildId: 'guild-1',
+        userId: 'alice',
+        optionValues: {
+          user: 'bob',
+          currency: 'SHD',
+          amount: '10.00',
+        },
+      });
+      await lumen.handleInteraction(xfer.interaction);
+      expect(store.balance(bobIds.shdWallet)).toBe(990n);
+      expect(store.balance(aliceIds.shdSink)).toBe(10n);
+
+      // 5. /audit-supply blocked without ManageGuild by LumenKit requirePermissions guard
+      const auditDenied = createMockSlashInteraction('audit-supply', {
+        guildId: 'guild-1',
+        userId: 'alice',
+        memberPermissions: 0n,
+      });
+      await lumen.handleInteraction(auditDenied.interaction);
+      expect(auditDenied.replies.some((r) => r.method === 'deferReply')).toBe(false);
+
+      // 6. /audit-supply allowed with ManageGuild, defers and edits with conserved audit embed
+      const auditOk = createMockSlashInteraction('audit-supply', {
+        guildId: 'guild-1',
+        userId: 'admin',
+        memberPermissions: PermissionFlagsBits.ManageGuild,
+      });
+      await lumen.handleInteraction(auditOk.interaction);
+      expect(auditOk.replies.map((r) => r.method)).toEqual(['deferReply', 'editReply']);
+      const editPayload = auditOk.replies[1]?.payload as {
+        embeds?: Array<{ title?: string; color?: number }>;
+      };
+      expect(editPayload.embeds?.[0]?.color).toBe(COLORS.copper);
+      expect(editPayload.embeds?.[0]?.title).toBe('Supply Audit — Conserved');
+
+      await lumen.detach();
+    } finally {
+      store.close();
+    }
+  });
+});

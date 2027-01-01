@@ -2,10 +2,15 @@ import crypto from 'node:crypto';
 import {
   type APIEmbed,
   type APIInteractionResponse,
+  ApplicationCommandOptionType,
   MessageFlags,
 } from 'discord-api-types/v10';
 import type { SqliteLedgerStore } from '../storage/sqlite-store.js';
-import { type CommandContext, dispatchCommand } from './commands.js';
+import {
+  COMMAND_DEFINITIONS,
+  type CommandContext,
+  dispatchCommand,
+} from './commands.js';
 import { errorReply } from './embeds.js';
 
 export interface GatewayOption {
@@ -13,9 +18,18 @@ export interface GatewayOption {
   readonly value?: string | number | boolean;
 }
 
+export interface GatewayOptionsResolver {
+  readonly data?: readonly GatewayOption[];
+  getString?(name: string): string | null;
+  getInteger?(name: string): number | null;
+  getNumber?(name: string): number | null;
+  getBoolean?(name: string): boolean | null;
+  getUser?(name: string): { readonly id: string } | null;
+}
+
 /**
  * Minimal structural subset of `discord.js`'s `ChatInputCommandInteraction`
- * so the adapter stays decoupled and directly unit-testable.
+ * (also compatible with `@watispro1/lumenkit/testing`'s `createMockSlashInteraction`).
  */
 export interface GatewaySlashInteraction {
   readonly id: string;
@@ -23,7 +37,7 @@ export interface GatewaySlashInteraction {
   readonly user: { readonly id: string };
   readonly memberPermissions: { readonly bitfield: bigint } | null;
   readonly commandName: string;
-  readonly options: { readonly data: readonly GatewayOption[] };
+  readonly options: GatewayOptionsResolver;
   readonly deferred: boolean;
   readonly replied: boolean;
   deferReply(options?: { flags?: number }): Promise<unknown>;
@@ -56,6 +70,48 @@ function extractReplyPayload(response: APIInteractionResponse): ParsedReplyData 
   return {};
 }
 
+function extractOptionsMap(
+  commandName: string,
+  resolver: GatewayOptionsResolver,
+): Map<string, string | number | boolean> {
+  const options = new Map<string, string | number | boolean>();
+  if (Array.isArray(resolver.data)) {
+    for (const opt of resolver.data) {
+      if (
+        typeof opt.value === 'string' ||
+        typeof opt.value === 'number' ||
+        typeof opt.value === 'boolean'
+      ) {
+        options.set(opt.name, opt.value);
+      }
+    }
+    return options;
+  }
+
+  // Fallback for option resolvers without `.data` (such as @watispro1/lumenkit/testing mocks)
+  const def = COMMAND_DEFINITIONS.find((c) => c.name === commandName);
+  for (const optDef of def?.options ?? []) {
+    if (optDef.type === ApplicationCommandOptionType.User) {
+      const userObj = resolver.getUser?.(optDef.name);
+      const userId = userObj?.id ?? resolver.getString?.(optDef.name);
+      if (userId) options.set(optDef.name, userId);
+    } else if (optDef.type === ApplicationCommandOptionType.String) {
+      const v = resolver.getString?.(optDef.name);
+      if (v !== null && v !== undefined) options.set(optDef.name, v);
+    } else if (optDef.type === ApplicationCommandOptionType.Integer) {
+      const v = resolver.getInteger?.(optDef.name);
+      if (v !== null && v !== undefined) options.set(optDef.name, v);
+    } else if (optDef.type === ApplicationCommandOptionType.Number) {
+      const v = resolver.getNumber?.(optDef.name);
+      if (v !== null && v !== undefined) options.set(optDef.name, v);
+    } else if (optDef.type === ApplicationCommandOptionType.Boolean) {
+      const v = resolver.getBoolean?.(optDef.name);
+      if (v !== null && v !== undefined) options.set(optDef.name, v);
+    }
+  }
+  return options;
+}
+
 /**
  * Routes a `discord.js` ChatInputCommandInteraction through Cinderlode's
  * transport-agnostic `dispatchCommand` and SQLite double-entry ledger.
@@ -75,19 +131,15 @@ export async function handleGatewaySlashInteraction(
       return;
     }
 
-    const options = new Map<string, string | number | boolean>();
-    for (const opt of interaction.options.data) {
-      if (
-        typeof opt.value === 'string' ||
-        typeof opt.value === 'number' ||
-        typeof opt.value === 'boolean'
-      ) {
-        options.set(opt.name, opt.value);
-      }
-    }
+    const options = extractOptionsMap(interaction.commandName, interaction.options);
+
+    const interactionId =
+      typeof interaction.id === 'string' && interaction.id.length > 0
+        ? interaction.id
+        : crypto.randomUUID();
 
     const ctx: CommandContext = {
-      interactionId: interaction.id,
+      interactionId,
       guildId: interaction.guildId,
       userId: interaction.user.id,
       permissions: interaction.memberPermissions
