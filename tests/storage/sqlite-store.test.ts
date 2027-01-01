@@ -255,4 +255,70 @@ describe('SqliteLedgerStore & migrations', () => {
 
     store.close();
   });
+
+  it('rejects self-transfers and detects account-vs-ledger corruption in auditGuild', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cinderlode-audit-'));
+    const dbPath = path.join(tmpDir, 'audit.db');
+    const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+
+    try {
+      const store = SqliteLedgerStore.open(dbPath);
+      const alice = store.ensureUserAccounts('g:1', 'alice', now);
+      store.mintAtomic({
+        guildId: 'g:1',
+        toAccountId: alice.shdWallet,
+        currency: 'SHD',
+        amountMinor: 5_000n,
+        reasonCode: 'seed',
+        actorUserId: 'alice',
+        idempotencyKey: 'seed-1',
+        nowMs: now,
+      });
+
+      // Self-transfer must be rejected at the store layer
+      expect(() =>
+        store.transferAtomic({
+          guildId: 'g:1',
+          fromAccountId: alice.shdWallet,
+          toAccountId: alice.shdWallet,
+          currency: 'SHD',
+          amountMinor: 500n,
+          feeBps: 100,
+          minFeeMinor: 1n,
+          actorUserId: 'alice',
+          idempotencyKey: 'self-xfer',
+          nowMs: now,
+        }),
+      ).toThrowError(expect.objectContaining({ code: 'InvalidInput' }));
+
+      // Clean guild passes every audit check
+      const clean = store.auditGuild('g:1');
+      expect(clean.healthy).toBe(true);
+      expect(clean.shd.accountBalanceDrift).toBe(0n);
+      expect(clean.shd.ledgerDrift).toBe(0n);
+      expect(clean.shd.unbalancedTransactions).toBe(0);
+      expect(clean.shd.accountLedgerMismatches).toBe(0);
+      expect(clean.shd.negativeNonMintAccounts).toBe(0);
+      expect(clean.shd.invalidLedgerReferences).toBe(0);
+      store.close();
+
+      // Tamper directly with accounts.balance_minor while leaving ledger_entries untouched
+      const rawDb = new Database(dbPath);
+      rawDb
+        .prepare('UPDATE accounts SET balance_minor = balance_minor + 999 WHERE account_id = ?')
+        .run(alice.shdWallet);
+      rawDb.close();
+
+      // Reopen store (also exercises Migration 1 & 2 idempotency) and verify audit catches tamper
+      const reopened = SqliteLedgerStore.open(dbPath);
+      const tampered = reopened.auditGuild('g:1');
+      expect(tampered.healthy).toBe(false);
+      expect(tampered.shd.ledgerDrift).toBe(0n); // historical ledger still sums to 0
+      expect(tampered.shd.accountBalanceDrift).toBe(999n); // account sum caught drift!
+      expect(tampered.shd.accountLedgerMismatches).toBe(1); // account-vs-ledger caught mismatch!
+      reopened.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

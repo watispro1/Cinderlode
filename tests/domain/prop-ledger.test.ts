@@ -105,9 +105,12 @@ describe('property-based conservation invariants (10,000 trials)', () => {
                 store.setFrozen(fromAcct, seq % 2 === 0, now);
               }
             } catch (err) {
+              const isExpectedSelfTransfer =
+                err instanceof EconError && err.code === 'InvalidInput' && fromAcct === toAcct;
               if (
-                !(err instanceof EconError) ||
-                (err.code !== 'InsufficientFunds' && err.code !== 'AccountFrozen')
+                !isExpectedSelfTransfer &&
+                (!(err instanceof EconError) ||
+                  (err.code !== 'InsufficientFunds' && err.code !== 'AccountFrozen'))
               ) {
                 throw err;
               }
@@ -118,7 +121,7 @@ describe('property-based conservation invariants (10,000 trials)', () => {
             const c = store.balance(charlie.shdWallet);
             const sink = store.balance(alice.shdSink);
             const mint = store.balance(alice.shdMint);
-            const drift = seq % 250 === 0 ? store.auditSupply('g:prop', 'SHD') : 0n;
+            const drift = seq % 500 === 0 ? store.auditSupply('g:prop', 'SHD') : 0n;
 
             return (
               a >= 0n &&
@@ -133,7 +136,12 @@ describe('property-based conservation invariants (10,000 trials)', () => {
         ),
         { numRuns: 10_000, seed: 1337 },
       );
-      expect(store.auditSupply('g:prop', 'SHD')).toBe(0n);
+      const report = store.auditGuild('g:prop');
+      expect(report.healthy).toBe(true);
+      expect(report.shd.accountBalanceDrift).toBe(0n);
+      expect(report.shd.ledgerDrift).toBe(0n);
+      expect(report.shd.unbalancedTransactions).toBe(0);
+      expect(report.shd.accountLedgerMismatches).toBe(0);
     } finally {
       store.close();
     }

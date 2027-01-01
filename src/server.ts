@@ -1,5 +1,5 @@
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { handleInteraction } from './discord/interactions.js';
+import { type FollowupSender, handleInteraction } from './discord/interactions.js';
 import type { SqliteLedgerStore } from './storage/sqlite-store.js';
 
 const MAX_BODY_BYTES = 1 << 20; // 1 MiB (defense-in-depth behind edge verifier)
@@ -7,6 +7,7 @@ const MAX_BODY_BYTES = 1 << 20; // 1 MiB (defense-in-depth behind edge verifier)
 export interface CoreServerOptions {
   readonly nowMs?: () => number;
   readonly rngInt?: (max: number) => number;
+  readonly followupSender?: FollowupSender;
 }
 
 function sendJson(res: ServerResponse, status: number, body: string): void {
@@ -97,7 +98,13 @@ export function createCoreServer(
           return;
         }
 
-        const result = handleInteraction(parsed, store, opts.nowMs, opts.rngInt);
+        const result = handleInteraction(
+          parsed,
+          store,
+          opts.nowMs,
+          opts.rngInt,
+          opts.followupSender,
+        );
         sendJson(res, result.status, result.body);
         return;
       }

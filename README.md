@@ -8,13 +8,13 @@
 
 | Command | Description |
 | --- | --- |
-| `/balance [user]` | Inspect Wallet `SHD`, Vault `SHD` (with capacity), and `BLN` balances. |
-| `/daily` | Claim your 24h Shard stipend with a `+5%`/day streak bonus (capped at `+50%`). |
-| `/mine` | Spend Vein Stamina (max 100, regens 1 per 6m), manage Pickaxe Heat, and extract raw ore. |
-| `/deposit <amount>` | Move `SHD` from Wallet to Vault up to your Vault capacity. |
-| `/withdraw <amount>` | Move `SHD` from Vault back to Wallet. |
-| `/transfer <user> <amount>` | Send `SHD` to another player (`1%` fee burned to `system:sink_burn`). |
-| `/audit-supply` | (`Manage Server` only) Verify zero-sum double-entry conservation across the guild. |
+| `/balance [user]` | Inspect Wallet `SHD`, Vault `SHD` (with capacity), `BLN`, escrow, and ore inventory. |
+| `/daily` | Claim your rolling 24-hour Shard stipend (`+5%`/day streak after day 1, capped at `+50%` on day 11; 48h streak window). |
+| `/mine [depth]` | Spend Vein Stamina (max 100, regens 1 per 6m), manage Pickaxe Heat, and extract raw ore. |
+| `/deposit <amount>` | Move `SHD` from Wallet to Vault up to your Vault capacity (`all` supported). |
+| `/withdraw <amount>` | Move `SHD` from Vault back to Wallet (`all` supported). |
+| `/transfer <user> <currency> <amount>` | Send `SHD` or `BLN` to another player (`1%` fee, minimum `1` minor unit, burned to `system:sink_burn`). |
+| `/audit-supply` | (`Manage Server` only, deferred response) Verify account balances, ledger entries, per-tx sums, reconciliation, and references across the guild. |
 
 > **Scope Freeze:** Additional verticals (`/smelt`, vault upgrades, limit-order market) are intentionally deferred until this 7-command loop runs live with zero conservation drift and zero replay double-spends. See [`context.md`](./context.md).
 

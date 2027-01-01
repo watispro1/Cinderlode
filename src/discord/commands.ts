@@ -5,9 +5,16 @@ import {
   type RESTPostAPIChatInputApplicationCommandsJSONBody,
 } from 'discord-api-types/v10';
 import { type Currency, formatMinor, parseAmountToMinor } from '../domain/currency.js';
-import { hasManageServerPerm } from '../domain/economy.js';
+import {
+  TRANSFER_FEE_BPS,
+  TRANSFER_MIN_FEE_MINOR,
+  hasManageServerPerm,
+} from '../domain/economy.js';
 import { EconError, StoreError } from '../domain/errors.js';
-import { type SqliteLedgerStore, accountIds } from '../storage/sqlite-store.js';
+import {
+  type CurrencyAuditReport,
+  type SqliteLedgerStore,
+} from '../storage/sqlite-store.js';
 import { COLORS, embedReply, errorReply } from './embeds.js';
 
 export const COMMAND_DEFINITIONS: readonly RESTPostAPIChatInputApplicationCommandsJSONBody[] = [
@@ -27,7 +34,7 @@ export const COMMAND_DEFINITIONS: readonly RESTPostAPIChatInputApplicationComman
   {
     name: 'daily',
     type: ApplicationCommandType.ChatInput,
-    description: 'Claim your daily UTC Shard stipend with streak bonus.',
+    description: 'Claim your rolling 24-hour Shard stipend with streak bonus.',
   },
   {
     name: 'mine',
@@ -241,6 +248,9 @@ function executeCommand(
       if (typeof recipientOpt !== 'string' || recipientOpt.length === 0) {
         throw new EconError('InvalidInput', 'A valid recipient user is required.');
       }
+      if (recipientOpt === ctx.userId) {
+        throw new EconError('InvalidInput', 'Cannot transfer to your own account.');
+      }
       const currency = parseCurrency(ctx.options.get('currency'));
       const rawAmt = ctx.options.get('amount');
       const amountMinor = parseAmountToMinor(typeof rawAmt === 'string' ? rawAmt : '', currency);
@@ -256,7 +266,8 @@ function executeCommand(
         toAccountId: toAcct,
         currency,
         amountMinor,
-        feeBps: 0,
+        feeBps: TRANSFER_FEE_BPS,
+        minFeeMinor: TRANSFER_MIN_FEE_MINOR,
         actorUserId: ctx.userId,
         idempotencyKey: ctx.interactionId,
         nowMs,
@@ -268,7 +279,7 @@ function executeCommand(
         description: `<@${ctx.userId}> transferred **${formatMinor(currency, split.netMinor)}** to <@${recipientOpt}>.`,
         fields: [
           { name: 'Gross', value: formatMinor(currency, amountMinor), inline: true },
-          { name: 'Fee', value: formatMinor(currency, split.feeMinor), inline: true },
+          { name: 'Fee Burned (1%)', value: formatMinor(currency, split.feeMinor), inline: true },
           { name: 'Sender Balance', value: formatMinor(currency, store.balance(fromAcct)), inline: true },
         ],
       });
@@ -278,14 +289,28 @@ function executeCommand(
       if (!hasManageServerPerm(ctx.permissions)) {
         return errorReply('Permission Denied', 'Requires `Manage Server` permission (no Administrator needed).');
       }
-      const shdDrift = store.auditSupply(ctx.guildId, 'SHD');
-      const blnDrift = store.auditSupply(ctx.guildId, 'BLN');
-      const healthy = shdDrift === 0n && blnDrift === 0n;
+      const report = store.auditGuild(ctx.guildId);
+      const fmtCurrency = (c: CurrencyAuditReport): string =>
+        [
+          `Account drift: **${formatMinor(c.currency, c.accountBalanceDrift)}**`,
+          `Ledger drift: **${formatMinor(c.currency, c.ledgerDrift)}**`,
+          `Unbalanced txs: **${c.unbalancedTransactions}**`,
+          `Acct/ledger mismatches: **${c.accountLedgerMismatches}**`,
+          `Negative non-mint: **${c.negativeNonMintAccounts}**`,
+          `Invalid refs: **${c.invalidLedgerReferences}**`,
+        ].join('\n');
+
       return embedReply({
         ephemeral: true,
-        color: healthy ? COLORS.copper : COLORS.oxblood,
-        title: healthy ? 'Supply Audit — Conserved' : 'Supply Audit — DRIFT DETECTED',
-        description: `SHD drift: **${formatMinor('SHD', shdDrift)}**\nBLN drift: **${formatMinor('BLN', blnDrift)}**`,
+        color: report.healthy ? COLORS.copper : COLORS.oxblood,
+        title: report.healthy ? 'Supply Audit — Conserved' : 'Supply Audit — DRIFT DETECTED',
+        description: report.healthy
+          ? 'All account balances, ledger entries, per-transaction sums, and references reconciled cleanly.'
+          : 'One or more conservation or reconciliation checks failed. Inspect the fields below.',
+        fields: [
+          { name: 'Shards (SHD)', value: fmtCurrency(report.shd), inline: true },
+          { name: 'Bullion (BLN)', value: fmtCurrency(report.bln), inline: true },
+        ],
       });
     }
 

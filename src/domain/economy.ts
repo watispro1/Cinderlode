@@ -2,7 +2,11 @@ import { EconError } from './errors.js';
 
 export const DAILY_BASE_MINOR = 10_000n; // 100.00 SHD
 export const DAILY_STREAK_STEP_BPS = 500n; // +5% per consecutive day
-export const DAILY_STREAK_CAP_BPS = 5_000n; // +50% cap
+export const DAILY_STREAK_CAP_BPS = 5_000n; // +50% cap (reached on day 11)
+export const DAILY_COOLDOWN_MS = 86_400_000; // 24 hours rolling cooldown
+export const DAILY_STREAK_WINDOW_MS = 172_800_000; // 48 hours from last claim to preserve streak
+export const TRANSFER_FEE_BPS = 100; // 1% transfer fee burned to system:sink_burn
+export const TRANSFER_MIN_FEE_MINOR = 1n; // minimum 0.01 SHD (1 fleck) or 1 micro-bar BLN
 export const MAX_VAULT_TIER = 20;
 
 const MANAGE_SERVER_BIT = 0x20n; // Discord Manage Guild permission (least-privilege)
@@ -11,6 +15,7 @@ export interface DailyOutcome {
   readonly newStreak: number;
   readonly rewardMinor: bigint;
   readonly bonusBps: number;
+  readonly nextClaimAtMs: number;
 }
 
 export function utcDayYYYYMMDD(tsMs: number): number {
@@ -28,20 +33,39 @@ export function isNextUtcDay(prevYYYYMMDD: number, currYYYYMMDD: number): boolea
   return currYYYYMMDD === expected;
 }
 
+function formatRemainingCooldown(remainingMs: number): string {
+  const totalMinutes = Math.max(1, Math.ceil(remainingMs / 60_000));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) {
+    return `${minutes}m`;
+  }
+  return `${hours}h ${minutes}m`;
+}
+
 /**
- * Computes `/daily` reward using exact bigint arithmetic:
- * base 100.00 SHD + 5% per consecutive streak day, capped at +50% (day 11+).
+ * Computes `/daily` reward using exact bigint arithmetic with a rolling 24-hour cooldown:
+ * - Requires at least 24 hours (`DAILY_COOLDOWN_MS`) since `lastDailyAtMs` (also rejects clock regression).
+ * - Preserves and increments streak if claimed within 48 hours (`DAILY_STREAK_WINDOW_MS`); otherwise resets to 1.
+ * - Base 100.00 SHD + 5% per consecutive streak day after day 1, capped at +50% on day 11+.
  */
 export function computeDaily(
-  prevDay: number | null,
-  todayDay: number,
+  lastDailyAtMs: number | null,
+  nowMs: number,
   prevStreak: number,
 ): DailyOutcome {
-  if (prevDay !== null && prevDay === todayDay) {
-    throw new EconError('AlreadyClaimedToday', 'Daily stipend already claimed for today (UTC).');
+  let newStreak = 1;
+  if (lastDailyAtMs !== null) {
+    const elapsedMs = nowMs - lastDailyAtMs;
+    if (elapsedMs < DAILY_COOLDOWN_MS) {
+      const remainingMs = DAILY_COOLDOWN_MS - Math.max(0, elapsedMs);
+      throw new EconError(
+        'AlreadyClaimedToday',
+        `Daily stipend is on cooldown. Try again in ${formatRemainingCooldown(remainingMs)}.`,
+      );
+    }
+    newStreak = elapsedMs <= DAILY_STREAK_WINDOW_MS ? Math.max(1, prevStreak + 1) : 1;
   }
-  const newStreak =
-    prevDay !== null && isNextUtcDay(prevDay, todayDay) ? Math.max(1, prevStreak + 1) : 1;
   const rawBonusBps = BigInt(newStreak - 1) * DAILY_STREAK_STEP_BPS;
   const bonusBpsBig = rawBonusBps > DAILY_STREAK_CAP_BPS ? DAILY_STREAK_CAP_BPS : rawBonusBps;
   const rewardMinor = DAILY_BASE_MINOR + (DAILY_BASE_MINOR * bonusBpsBig) / 10_000n;
@@ -49,6 +73,7 @@ export function computeDaily(
     newStreak,
     rewardMinor,
     bonusBps: Number(bonusBpsBig),
+    nextClaimAtMs: nowMs + DAILY_COOLDOWN_MS,
   };
 }
 
