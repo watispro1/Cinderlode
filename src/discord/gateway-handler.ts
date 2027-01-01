@@ -121,6 +121,7 @@ export async function handleGatewaySlashInteraction(
   store: SqliteLedgerStore,
   nowMs: () => number = Date.now,
   rngInt: (max: number) => number = defaultRngInt,
+  extraComponents?: readonly unknown[],
 ): Promise<void> {
   try {
     if (!interaction.guildId) {
@@ -163,7 +164,11 @@ export async function handleGatewaySlashInteraction(
 
     const rawJson = dispatchCommand(ctx, store, nowMs(), rngInt);
     const payload = extractReplyPayload(JSON.parse(rawJson) as APIInteractionResponse);
-    await interaction.reply(payload as Record<string, unknown>);
+    const replyPayload: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+    if (extraComponents && extraComponents.length > 0) {
+      replyPayload['components'] = extraComponents;
+    }
+    await interaction.reply(replyPayload);
   } catch (err) {
     console.error('cinderlode gateway interaction error:', err);
     const fallback = extractReplyPayload(

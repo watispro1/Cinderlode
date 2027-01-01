@@ -4,9 +4,11 @@ import Database from 'better-sqlite3';
 import { type Currency, type FeeSplit, splitFee } from '../domain/currency.js';
 import {
   type DailyOutcome,
+  MAX_VAULT_TIER,
   computeDaily,
   utcDayYYYYMMDD,
   vaultCapacity,
+  vaultUpgradeCost,
 } from '../domain/economy.js';
 import { EconError, StoreError } from '../domain/errors.js';
 import {
@@ -18,8 +20,16 @@ import {
 import {
   MAX_STAMINA,
   type MineOutcome,
+  type OreCode,
   computeMine,
+  effectiveHeat,
+  effectiveStamina,
 } from '../domain/mining.js';
+import {
+  SMELT_BASE_FEE_BPS,
+  type SmeltOutcome,
+  computeSmelt,
+} from '../domain/smelting.js';
 import { migrateSqlite } from './migrations.js';
 
 export interface UserAccountIds {
@@ -61,6 +71,9 @@ export interface UserSnapshot {
   readonly blnEscrow: bigint;
   readonly vaultTier: number;
   readonly vaultCap: bigint;
+  readonly stamina: number;
+  readonly heat: number;
+  readonly dailyStreak: number;
   readonly inventory: readonly InventoryItem[];
 }
 
@@ -258,6 +271,7 @@ export class SqliteLedgerStore {
     const ids = this.ensureUserAccounts(guildId, userId, nowMs);
     const prog = this.getProgressionRow(guildId, userId, nowMs);
     const vaultTier = Number(prog.vault_tier);
+    const lastUpdated = Number(prog.stamina_updated_ms);
     return {
       shdWallet: this.balance(ids.shdWallet),
       shdBank: this.balance(ids.shdBank),
@@ -266,8 +280,44 @@ export class SqliteLedgerStore {
       blnEscrow: this.balance(ids.blnEscrow),
       vaultTier,
       vaultCap: vaultCapacity(vaultTier),
+      stamina: effectiveStamina(Number(prog.vein_stamina), lastUpdated, nowMs),
+      heat: effectiveHeat(Number(prog.pickaxe_heat), lastUpdated, nowMs),
+      dailyStreak: Number(prog.daily_streak),
       inventory: this.getInventory(guildId, userId),
     };
+  }
+
+  /**
+   * Deletes up to `limit` expired response-cache rows from `idempotency_keys`.
+   * Never touches `ledger_entries`.
+   */
+  public pruneExpiredIdempotencyKeys(nowMs: number, limit = 500): number {
+    const safeLimit = Math.max(1, Math.min(10_000, Math.trunc(limit)));
+    const info = this.db
+      .prepare(
+        `DELETE FROM idempotency_keys
+         WHERE idempotency_key IN (
+           SELECT idempotency_key FROM idempotency_keys
+           WHERE expires_at_ms <= ?
+           ORDER BY expires_at_ms ASC
+           LIMIT ?
+         )`,
+      )
+      .run(BigInt(nowMs), BigInt(safeLimit));
+    return info.changes;
+  }
+
+  /**
+   * Takes a consistent online SQLite snapshot using `VACUUM INTO` (safe while WAL mode is active).
+   */
+  public backupTo(destPath: string): void {
+    const resolved = path.resolve(destPath);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    if (fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+    const escaped = resolved.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}'`);
   }
 
   public getCachedResponse(idempotencyKey: string, guildId: string, nowMs: number): string | null {
@@ -926,7 +976,7 @@ export class SqliteLedgerStore {
           .run(
             BigInt(outcome.newStamina),
             BigInt(outcome.newHeat),
-            BigInt(nowMs),
+            BigInt(outcome.nextUpdatedMs),
             guildId,
             userId,
           );
@@ -943,5 +993,200 @@ export class SqliteLedgerStore {
     });
     run.immediate();
     return { ...outcome, newWallet: this.balance(ids.shdWallet) };
+  }
+
+  /**
+   * Atomically smelts mined ore into refined Shards (`SHD`) or Bullion (`BLN`):
+   * - Decrements ore inventory
+   * - Burns Shard fuel (`wallet:SHD -> system:sink_burn:SHD`)
+   * - Mints gross output (`system:faucet_mint -> wallet + system:sink_burn` fee)
+   * Every currency stays strictly zero-sum across the transaction.
+   */
+  public smeltAtomic(
+    guildId: string,
+    userId: string,
+    oreCode: OreCode,
+    quantity: bigint | 'all',
+    idempotencyKey: string,
+    nowMs: number,
+  ): SmeltOutcome & { remainingOre: bigint; newShdWallet: bigint; newBlnWallet: bigint } {
+    const ids = this.ensureUserAccounts(guildId, userId, nowMs);
+    let outcome!: SmeltOutcome;
+    let remainingOre = 0n;
+
+    const run = this.db.transaction(() => {
+      const invRow = this.db
+        .prepare(
+          'SELECT quantity FROM inventories WHERE guild_id = ? AND user_id = ? AND item_code = ?',
+        )
+        .get(guildId, userId, oreCode) as { quantity: bigint } | undefined;
+      const available = invRow?.quantity ?? 0n;
+
+      const qty = quantity === 'all' ? available : quantity;
+      if (qty <= 0n || available < qty) {
+        throw new EconError(
+          'InsufficientFunds',
+          `Not enough ${oreCode} to smelt (available=${available.toString()}).`,
+        );
+      }
+
+      outcome = computeSmelt(oreCode, qty, SMELT_BASE_FEE_BPS);
+
+      if (this.hasLedgerIdempotency(idempotencyKey, guildId)) {
+        remainingOre = available;
+        return;
+      }
+
+      const shdWalletAcct = this.assertAccountValidInTx(ids.shdWallet, guildId, 'SHD');
+      if (shdWalletAcct.balance_minor < outcome.fuelCostShdMinor) {
+        throw new EconError(
+          'InsufficientFunds',
+          `Need ${outcome.fuelCostShdMinor.toString()} SHD flecks for furnace fuel.`,
+        );
+      }
+
+      const legs: LedgerLeg[] = [];
+      if (outcome.fuelCostShdMinor > 0n) {
+        legs.push(
+          {
+            accountId: ids.shdWallet,
+            currency: 'SHD',
+            amountMinor: -outcome.fuelCostShdMinor,
+            reasonCode: 'smelt_fuel_out',
+          },
+          {
+            accountId: ids.shdSink,
+            currency: 'SHD',
+            amountMinor: outcome.fuelCostShdMinor,
+            reasonCode: 'smelt_fuel_burn',
+          },
+        );
+      }
+
+      const outMint = outcome.outputCurrency === 'SHD' ? ids.shdMint : ids.blnMint;
+      const outWallet = outcome.outputCurrency === 'SHD' ? ids.shdWallet : ids.blnWallet;
+      const outSink = outcome.outputCurrency === 'SHD' ? ids.shdSink : ids.blnSink;
+
+      legs.push({
+        accountId: outMint,
+        currency: outcome.outputCurrency,
+        amountMinor: -outcome.grossOutputMinor,
+        reasonCode: 'smelt_mint',
+      });
+      if (outcome.netOutputMinor > 0n) {
+        legs.push({
+          accountId: outWallet,
+          currency: outcome.outputCurrency,
+          amountMinor: outcome.netOutputMinor,
+          reasonCode: 'smelt_out',
+        });
+      }
+      if (outcome.feeMinor > 0n) {
+        legs.push({
+          accountId: outSink,
+          currency: outcome.outputCurrency,
+          amountMinor: outcome.feeMinor,
+          reasonCode: 'smelt_fee_burn',
+        });
+      }
+
+      const posted = this.postBalancedLegsInTx(guildId, legs, userId, idempotencyKey, nowMs);
+      if (posted) {
+        remainingOre = available - qty;
+        this.db
+          .prepare(
+            `UPDATE inventories
+             SET quantity = ?, updated_at_ms = ?
+             WHERE guild_id = ? AND user_id = ? AND item_code = ?`,
+          )
+          .run(remainingOre, BigInt(nowMs), guildId, userId, oreCode);
+      } else {
+        remainingOre = available;
+      }
+    });
+    run.immediate();
+
+    return {
+      ...outcome,
+      remainingOre,
+      newShdWallet: this.balance(ids.shdWallet),
+      newBlnWallet: this.balance(ids.blnWallet),
+    };
+  }
+
+  /**
+   * Atomically upgrades a player's bank vault tier by burning the quadratic Shard upgrade cost
+   * (`25_000 * nextTier^2` flecks) to `system:sink_burn:SHD`.
+   */
+  public upgradeVaultAtomic(
+    guildId: string,
+    userId: string,
+    idempotencyKey: string,
+    nowMs: number,
+  ): { newTier: number; costMinor: bigint; newCap: bigint; newWallet: bigint } {
+    const ids = this.ensureUserAccounts(guildId, userId, nowMs);
+    let newTier = 1;
+    let costMinor = 0n;
+
+    const run = this.db.transaction(() => {
+      const prog = this.getProgressionRow(guildId, userId, nowMs);
+      const currentTier = Number(prog.vault_tier);
+      if (currentTier >= MAX_VAULT_TIER) {
+        throw new EconError(
+          'VaultCapacityExceeded',
+          `Your bank vault is already at maximum tier (${MAX_VAULT_TIER}).`,
+        );
+      }
+      newTier = currentTier + 1;
+      costMinor = vaultUpgradeCost(newTier);
+
+      if (this.hasLedgerIdempotency(idempotencyKey, guildId)) {
+        return;
+      }
+
+      const walletAcct = this.assertAccountValidInTx(ids.shdWallet, guildId, 'SHD');
+      if (walletAcct.balance_minor < costMinor) {
+        throw new EconError(
+          'InsufficientFunds',
+          `Need ${costMinor.toString()} SHD flecks in wallet to upgrade to Tier ${newTier}.`,
+        );
+      }
+
+      const posted = this.postBalancedLegsInTx(
+        guildId,
+        [
+          {
+            accountId: ids.shdWallet,
+            currency: 'SHD',
+            amountMinor: -costMinor,
+            reasonCode: 'vault_upgrade',
+          },
+          {
+            accountId: ids.shdSink,
+            currency: 'SHD',
+            amountMinor: costMinor,
+            reasonCode: 'vault_upgrade_burn',
+          },
+        ],
+        userId,
+        idempotencyKey,
+        nowMs,
+      );
+      if (posted) {
+        this.db
+          .prepare(
+            'UPDATE jobs_and_streaks SET vault_tier = ? WHERE guild_id = ? AND user_id = ?',
+          )
+          .run(BigInt(newTier), guildId, userId);
+      }
+    });
+    run.immediate();
+
+    return {
+      newTier,
+      costMinor,
+      newCap: vaultCapacity(newTier),
+      newWallet: this.balance(ids.shdWallet),
+    };
   }
 }

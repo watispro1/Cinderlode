@@ -321,4 +321,75 @@ describe('SqliteLedgerStore & migrations', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('enforces append-only ledger triggers, prunes expired idempotency keys, backs up via VACUUM INTO, and conserves smelt + vault upgrade', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cinderlode-p1-'));
+    const dbPath = path.join(tmpDir, 'live.db');
+    const backupPath = path.join(tmpDir, 'backups', 'snapshot.db');
+    const now = Date.UTC(2027, 0, 1, 12, 0, 0);
+
+    try {
+      const store = SqliteLedgerStore.open(dbPath);
+      const alice = store.ensureUserAccounts('g:1', 'alice', now);
+
+      // Seed wallet + mine ore (depth 3, roll 90 -> Oxblood Core -> BLN smelting!)
+      store.mintAtomic({
+        guildId: 'g:1',
+        toAccountId: alice.shdWallet,
+        currency: 'SHD',
+        amountMinor: 200_000n, // 2,000.00 SHD
+        reasonCode: 'seed',
+        actorUserId: 'alice',
+        idempotencyKey: 'p1-seed',
+        nowMs: now,
+      });
+
+      const mined = store.mineAtomic('g:1', 'alice', 3, 'p1-mine-1', now, 90);
+      expect(mined.oreCode).toBe('ore_oxblood_core');
+
+      // Smelt Oxblood Core -> BLN (burns SHD fuel + 4% BLN fee, mints net BLN)
+      const smelted = store.smeltAtomic('g:1', 'alice', 'ore_oxblood_core', 'all', 'p1-smelt-1', now);
+      expect(smelted.outputCurrency).toBe('BLN');
+      expect(smelted.netOutputMinor).toBe(48_000n);
+      expect(smelted.feeMinor).toBe(2_000n);
+      expect(smelted.remainingOre).toBe(0n);
+      expect(store.balance(alice.blnWallet)).toBe(48_000n);
+      expect(store.balance(alice.blnSink)).toBe(2_000n);
+
+      // Upgrade vault from Tier 1 -> Tier 2 (burns 100,000 flecks = 1,000.00 SHD)
+      const upgraded = store.upgradeVaultAtomic('g:1', 'alice', 'p1-vault-2', now);
+      expect(upgraded.newTier).toBe(2);
+      expect(upgraded.costMinor).toBe(100_000n);
+      expect(upgraded.newCap).toBe(200_000n);
+
+      // Both SHD and BLN remain 100% conserved across all checks
+      expect(store.auditGuild('g:1').healthy).toBe(true);
+
+      // Prune expired idempotency keys (leaves live keys intact)
+      store.saveCachedResponse('old-key', 'g:1', 'daily', '{"type":4}', now - 100_000_000);
+      store.saveCachedResponse('fresh-key', 'g:1', 'daily', '{"type":4}', now);
+      expect(store.pruneExpiredIdempotencyKeys(now)).toBe(1);
+      expect(store.getCachedResponse('fresh-key', 'g:1', now)).toBe('{"type":4}');
+
+      // Online VACUUM INTO backup & restore verification
+      store.backupTo(backupPath);
+      const restored = SqliteLedgerStore.open(backupPath);
+      expect(restored.balance(alice.blnWallet)).toBe(48_000n);
+      expect(restored.auditGuild('g:1').healthy).toBe(true);
+      restored.close();
+      store.close();
+
+      // Append-only triggers reject UPDATE and DELETE on ledger_entries
+      const rawDb = new Database(dbPath);
+      expect(() =>
+        rawDb.prepare('UPDATE ledger_entries SET amount_minor = 1').run(),
+      ).toThrowError(/append-only/);
+      expect(() =>
+        rawDb.prepare('DELETE FROM ledger_entries').run(),
+      ).toThrowError(/append-only/);
+      rawDb.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

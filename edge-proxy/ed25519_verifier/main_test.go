@@ -451,3 +451,31 @@ func TestConcurrencyLimitReturns503(t *testing.T) {
 	}
 }
 
+func FuzzVerifyHandler(f *testing.F) {
+	f.Add("", "", []byte{})
+	f.Add("deadbeef", "1767000000", []byte(`{"type":1}`))
+	f.Add("not-hex!", "not-a-timestamp", []byte("corrupt"))
+	f.Add("00", "-99999999999999999999", []byte{0xff, 0x00, 0xfe})
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		f.Fatalf("generate key: %v", err)
+	}
+	upstream, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		f.Fatalf("parse url: %v", err)
+	}
+	fixedNow := time.Unix(1_767_000_000, 0)
+	h := NewHandler(pub, upstream, func() time.Time { return fixedNow })
+
+	f.Fuzz(func(t *testing.T, sigHex string, ts string, body []byte) {
+		req := httptest.NewRequest(http.MethodPost, "/interactions", bytes.NewReader(body))
+		req.Header.Set("X-Signature-Ed25519", sigHex)
+		req.Header.Set("X-Signature-Timestamp", ts)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusOK {
+			t.Fatalf("fuzzed unsigned input unexpectedly returned 200 (sig=%q ts=%q)", sigHex, ts)
+		}
+	})
+}

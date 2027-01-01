@@ -12,6 +12,13 @@ export type OreCode =
   | 'ore_deep_quartz'
   | 'ore_oxblood_core';
 
+export const ORE_LABELS: Record<OreCode, string> = {
+  ore_copper: 'Copper Ore',
+  ore_iron_slag: 'Iron Slag',
+  ore_deep_quartz: 'Deep Quartz',
+  ore_oxblood_core: 'Oxblood Core',
+};
+
 export interface MineInput {
   readonly depth: number;
   readonly stamina: number;
@@ -31,6 +38,8 @@ export interface MineOutcome {
   readonly newStamina: number;
   readonly newHeat: number;
   readonly overheatedAfter: boolean;
+  /** Updated timestamp preserving fractional stamina regeneration remainder when below MAX_STAMINA. */
+  readonly nextUpdatedMs: number;
 }
 
 export function effectiveStamina(stamina: number, lastUpdatedMs: number, nowMs: number): number {
@@ -60,25 +69,25 @@ const DEPTH_TABLE: Record<number, DepthConfig> = {
 function selectOre(depth: number, roll: number): { code: OreCode; label: string; qty: bigint; bonusMinor: bigint } {
   const r = Math.max(0, Math.min(99, Math.trunc(roll)));
   if (depth === 1) {
-    if (r < 70) return { code: 'ore_copper', label: 'Copper Ore', qty: 2n, bonusMinor: 250n };
-    if (r < 95) return { code: 'ore_iron_slag', label: 'Iron Slag', qty: 2n, bonusMinor: 400n };
-    return { code: 'ore_deep_quartz', label: 'Deep Quartz', qty: 1n, bonusMinor: 900n };
+    if (r < 70) return { code: 'ore_copper', label: ORE_LABELS.ore_copper, qty: 2n, bonusMinor: 250n };
+    if (r < 95) return { code: 'ore_iron_slag', label: ORE_LABELS.ore_iron_slag, qty: 2n, bonusMinor: 400n };
+    return { code: 'ore_deep_quartz', label: ORE_LABELS.ore_deep_quartz, qty: 1n, bonusMinor: 900n };
   }
   if (depth === 2) {
-    if (r < 35) return { code: 'ore_copper', label: 'Copper Ore', qty: 3n, bonusMinor: 500n };
-    if (r < 75) return { code: 'ore_iron_slag', label: 'Iron Slag', qty: 2n, bonusMinor: 800n };
-    if (r < 95) return { code: 'ore_deep_quartz', label: 'Deep Quartz', qty: 2n, bonusMinor: 1_500n };
-    return { code: 'ore_oxblood_core', label: 'Oxblood Core', qty: 1n, bonusMinor: 2_800n };
+    if (r < 35) return { code: 'ore_copper', label: ORE_LABELS.ore_copper, qty: 3n, bonusMinor: 500n };
+    if (r < 75) return { code: 'ore_iron_slag', label: ORE_LABELS.ore_iron_slag, qty: 2n, bonusMinor: 800n };
+    if (r < 95) return { code: 'ore_deep_quartz', label: ORE_LABELS.ore_deep_quartz, qty: 2n, bonusMinor: 1_500n };
+    return { code: 'ore_oxblood_core', label: ORE_LABELS.ore_oxblood_core, qty: 1n, bonusMinor: 2_800n };
   }
   // depth === 3
-  if (r < 20) return { code: 'ore_iron_slag', label: 'Iron Slag', qty: 3n, bonusMinor: 1_000n };
-  if (r < 70) return { code: 'ore_deep_quartz', label: 'Deep Quartz', qty: 2n, bonusMinor: 2_200n };
-  return { code: 'ore_oxblood_core', label: 'Oxblood Core', qty: 1n, bonusMinor: 4_200n };
+  if (r < 20) return { code: 'ore_iron_slag', label: ORE_LABELS.ore_iron_slag, qty: 3n, bonusMinor: 1_000n };
+  if (r < 70) return { code: 'ore_deep_quartz', label: ORE_LABELS.ore_deep_quartz, qty: 2n, bonusMinor: 2_200n };
+  return { code: 'ore_oxblood_core', label: ORE_LABELS.ore_oxblood_core, qty: 1n, bonusMinor: 4_200n };
 }
 
 /**
  * Pure mining transition: applies stamina regen & heat cooling, enforces overheat (>90%)
- * and stamina cost, and deterministically computes ore + Shard yield.
+ * and stamina cost, preserves fractional stamina regen progress, and deterministically computes ore + Shard yield.
  */
 export function computeMine(input: MineInput): MineOutcome {
   const cfg = DEPTH_TABLE[input.depth];
@@ -105,6 +114,10 @@ export function computeMine(input: MineInput): MineOutcome {
   const newStamina = curStamina - cfg.staminaCost;
   const newHeat = Math.min(MAX_HEAT, curHeat + cfg.heatGain);
 
+  const elapsed = Math.max(0, input.nowMs - input.lastUpdatedMs);
+  const nextUpdatedMs =
+    curStamina >= MAX_STAMINA ? input.nowMs : input.nowMs - (elapsed % STAMINA_REGEN_MS);
+
   return {
     depth: input.depth,
     oreCode: pick.code,
@@ -114,5 +127,6 @@ export function computeMine(input: MineInput): MineOutcome {
     newStamina,
     newHeat,
     overheatedAfter: newHeat > OVERHEAT_THRESHOLD,
+    nextUpdatedMs,
   };
 }

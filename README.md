@@ -4,13 +4,16 @@
 
 **Cinderlode** is a zero pay-to-win, double-entry economy Discord bot built with exact `bigint` integer accounting, atomic SQLite WAL transactions, and an audited Go 1.24 Ed25519 verification sidecar.
 
-## Live Minimal Loop (7 Commands)
+## Live Economy Commands (10 Commands)
 
 | Command | Description |
 | --- | --- |
 | `/balance [user]` | Inspect Wallet `SHD`, Vault `SHD` (with capacity), `BLN`, escrow, and ore inventory. |
 | `/daily` | Claim your rolling 24-hour Shard stipend (`+5%`/day streak after day 1, capped at `+50%` on day 11; 48h streak window). |
-| `/mine [depth]` | Spend Vein Stamina (max 100, regens 1 per 6m), manage Pickaxe Heat, and extract raw ore. |
+| `/mine [depth]` | Spend Vein Stamina (max 100, regens 1 per 6m with fractional progress preserved), manage Pickaxe Heat, and extract raw ore. |
+| `/inventory [user]` | View raw ore holdings, live Vein Stamina, Pickaxe Heat, daily streak, and Vault tier. |
+| `/smelt <ore> <quantity>` | Refine mined ore into `SHD` or scarce `BLN` (`Oxblood Core`) with Shard fuel burn + `4%` refining fee burned to `system:sink_burn`. |
+| `/vault [status\|upgrade]` | Check bank vault tier/capacity or burn Shards (`250 * tier^2 SHD`) to upgrade capacity. |
 | `/deposit <amount>` | Move `SHD` from Wallet to Vault up to your Vault capacity (`all` supported). |
 | `/withdraw <amount>` | Move `SHD` from Vault back to Wallet (`all` supported). |
 | `/transfer <user> <currency> <amount>` | Send `SHD` or `BLN` to another player (`1%` fee, minimum `1` minor unit, burned to `system:sink_burn`). |
