@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cinderlode — Zero Pay-to-Win Double-Entry Economy Discord Bot</title>
+    <meta
+      name="description"
+      content="Cinderlode is a zero pay-to-win Discord economy bot built on exact bigint double-entry accounting, append-only SQLite WAL ledgers, @watispro1/lumenkit, and custom 16-bit pixel art."
+    />
+    <link rel="icon" type="image/png" href="./assets/pixel/cinderlode_avatar.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="#top">
+          <img
+            class="pixel-art"
+            src="./assets/pixel/cinderlode_avatar.png"
+            alt="Cinderlode ingot emblem"
+            width="36"
+            height="36"
+          />
+          <span>Cinderlode</span>
+        </a>
+
+        <nav aria-label="Primary">
+          <ul class="nav-links">
+            <li><a href="#crew">Crew</a></li>
+            <li><a href="#commands">Commands</a></li>
+            <li><a href="#economy">Ledger</a></li>
+            <li><a href="#architecture">Architecture</a></li>
+          </ul>
+        </nav>
+
+        <div class="header-actions">
+          <a
+            class="btn btn-secondary btn-sm"
+            href="https://github.com/watispro1/Cinderlode"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub</a
+          >
+          <button id="open-deploy-modal" class="btn btn-primary btn-sm" type="button">
+            Deploy Bot
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- Hero + Interactive Discord Simulator -->
+      <section id="top" class="hero">
+        <div class="container hero-grid">
+          <div>
+            <p class="hero-eyebrow">Zero Pay-to-Win · Double-Entry Ledger · LumenKit</p>
+            <h1>Smelt deep. Trade sharp. Hold the vein.</h1>
+            <p class="hero-lead">
+              An industrial subterranean economy Discord bot engineered for multi-year balance
+              conservation. Exact <code>bigint</code> minor units, append-only SQLite WAL ledgers,
+              least-privilege permissions, and animated 16-bit pixel art.
+            </p>
+            <div class="hero-cta">
+              <button id="hero-deploy-btn" class="btn btn-primary" type="button">
+                Host on FadeHost / VPS
+              </button>
+              <a class="btn btn-secondary" href="#commands">Explore 11 Commands</a>
+            </div>
+            <dl class="hero-metrics">
+              <div>
+                <dt>Arithmetic</dt>
+                <dd>100% BigInt</dd>
+              </div>
+              <div>
+                <dt>Permissions</dt>
+                <dd>Zero Admin</dd>
+              </div>
+              <div>
+                <dt>Ledger</dt>
+                <dd>Append-Only</dd>
+              </div>
+            </dl>
+          </div>
+
+          <aside class="sim-panel" aria-label="Interactive Discord Command Preview">
+            <div class="sim-header">
+              <p class="sim-title">#cinderlode-foundry · live preview</p>
+              <span id="sim-ledger-bar" class="sim-ledger-bar">100.00 SHD · 0.0000 BLN</span>
+            </div>
+
+            <div class="sim-controls" role="group" aria-label="Simulate Cinderlode command">
+              <button class="sim-btn" type="button" data-sim="mine" aria-pressed="true">/mine</button>
+              <button class="sim-btn" type="button" data-sim="smelt" aria-pressed="false">/smelt</button>
+              <button class="sim-btn" type="button" data-sim="vault" aria-pressed="false">/vault</button>
+              <button class="sim-btn" type="button" data-sim="daily" aria-pressed="false">/daily</button>
+              <button class="sim-btn" type="button" data-sim="transfer" aria-pressed="false">/transfer</button>
+              <button class="sim-btn" type="button" data-sim="audit" aria-pressed="false">/audit-supply</button>
+            </div>
+
+            <article id="sim-embed" class="discord-embed" data-tone="copper" aria-live="polite">
+              <div class="embed-body">
+                <h2 id="sim-embed-title" class="embed-title">Vein Extraction — Depth 2</h2>
+                <p id="sim-embed-desc" class="embed-desc">
+                  Extracted <strong>2× Deep Quartz</strong> and <strong>45.00 SHD</strong>.
+                </p>
+                <dl id="sim-embed-fields" class="embed-fields"></dl>
+              </div>
+              <img
+                id="sim-embed-thumb"
+                class="embed-thumb pixel-art"
+                src="./assets/pixel/anim_mining_vein.gif"
+                data-gif="./assets/pixel/anim_mining_vein.gif"
+                data-png="./assets/pixel/npc_foreman_kael.png"
+                alt="Animated mining vein pixel art"
+                width="84"
+                height="84"
+              />
+              <p id="sim-embed-footer" class="embed-footer">
+                Foreman Kael — "Watch the heat gauge. A melted bit costs more than a lost seam."
+              </p>
+            </article>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Subterranean Crew (NPC Showcase) -->
+      <section id="crew" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <h2>The Subterranean Crew</h2>
+              <p class="section-sub">
+                Three custom 16-bit animated NPCs run the shafts, foundry furnaces, and reserve
+                vaults. Meet them in-server with <code>/npc</code>.
+              </p>
+            </div>
+          </div>
+
+          <div class="npc-grid">
+            <article class="npc-card" data-npc="foreman_kael">
+              <div class="npc-top">
+                <img
+                  class="npc-portrait pixel-art"
+                  src="./assets/pixel/npc_foreman_kael.gif"
+                  data-gif="./assets/pixel/npc_foreman_kael.gif"
+                  data-png="./assets/pixel/npc_foreman_kael.png"
+                  alt="Animated pixel art portrait of Foreman Kael"
+                  width="88"
+                  height="88"
+                  loading="lazy"
+                />
+                <div>
+                  <h3 class="npc-name">Foreman Kael</h3>
+                  <p class="npc-role">Subterranean Shaft Foreman</p>
+                  <p class="npc-station">Deep Vein Shafts (Depths 1–3)</p>
+                </div>
+              </div>
+              <p class="npc-bio">
+                Thirty years down in the basalt seams. Kael tracks every pickaxe swing, stamina
+                gauge, and overheat warning before a shaft collapses.
+              </p>
+              <blockquote class="npc-quote" data-quote-target>
+                "Watch the heat gauge. A melted bit costs more than a lost seam."
+              </blockquote>
+              <div class="npc-foot">
+                <span class="npc-cmds">/mine · /inventory</span>
+                <button class="btn btn-secondary btn-sm" type="button" data-talk="foreman_kael">
+                  Next Line
+                </button>
+              </div>
+            </article>
+
+            <article class="npc-card" data-npc="assayer_vex">
+              <div class="npc-top">
+                <img
+                  class="npc-portrait pixel-art"
+                  src="./assets/pixel/npc_assayer_vex.gif"
+                  data-gif="./assets/pixel/npc_assayer_vex.gif"
+                  data-png="./assets/pixel/npc_assayer_vex.png"
+                  alt="Animated pixel art portrait of Assayer Vex"
+                  width="88"
+                  height="88"
+                  loading="lazy"
+                />
+                <div>
+                  <h3 class="npc-name">Assayer Vex</h3>
+                  <p class="npc-role">Chief Foundry Metallurgist</p>
+                  <p class="npc-station">The Oxblood Crucible</p>
+                </div>
+              </div>
+              <p class="npc-bio">
+                Vex runs the high-heat reduction furnaces that turn raw slag into circulating
+                Shards and refine rare Oxblood Core into stamped Bullion.
+              </p>
+              <blockquote class="npc-quote" data-quote-target>
+                "Raw ore is dead weight until the furnace takes its 4% cut."
+              </blockquote>
+              <div class="npc-foot">
+                <span class="npc-cmds">/smelt · /inventory</span>
+                <button class="btn btn-secondary btn-sm" type="button" data-talk="assayer_vex">
+                  Next Line
+                </button>
+              </div>
+            </article>
+
+            <article class="npc-card" data-npc="vaultkeeper_orin">
+              <div class="npc-top">
+                <img
+                  class="npc-portrait pixel-art"
+                  src="./assets/pixel/npc_vaultkeeper_orin.gif"
+                  data-gif="./assets/pixel/npc_vaultkeeper_orin.gif"
+                  data-png="./assets/pixel/npc_vaultkeeper_orin.png"
+                  alt="Animated pixel art portrait of Vaultkeeper Orin"
+                  width="88"
+                  height="88"
+                  loading="lazy"
+                />
+                <div>
+                  <h3 class="npc-name">Vaultkeeper Orin</h3>
+                  <p class="npc-role">Warden of the Double-Entry Ledger</p>
+                  <p class="npc-station">Obsidian Reserve Vaults</p>
+                </div>
+              </div>
+              <p class="npc-bio">
+                Orin signs every debit and credit in the reserve books. Not a single fleck enters
+                or leaves the vault without a zero-sum balancing entry.
+              </p>
+              <blockquote class="npc-quote" data-quote-target>
+                "Every Shard minted has a matching debit. The ledger never forgets."
+              </blockquote>
+              <div class="npc-foot">
+                <span class="npc-cmds">/balance · /vault · /audit-supply</span>
+                <button class="btn btn-secondary btn-sm" type="button" data-talk="vaultkeeper_orin">
+                  Next Line
+                </button>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Filterable Command Reference -->
+      <section id="commands" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <h2>Command Reference</h2>
+              <p class="section-sub">
+                Eleven slash commands backed by atomic SQLite transactions and replay-safe
+                idempotency keys.
+              </p>
+            </div>
+            <div class="filter-bar" role="group" aria-label="Filter commands by category">
+              <button class="sim-btn" type="button" data-filter="all" aria-pressed="true">All (11)</button>
+              <button class="sim-btn" type="button" data-filter="mining" aria-pressed="false">Mining &amp; Refining</button>
+              <button class="sim-btn" type="button" data-filter="vault" aria-pressed="false">Vault &amp; Ledger</button>
+              <button class="sim-btn" type="button" data-filter="crew" aria-pressed="false">Crew &amp; Admin</button>
+            </div>
+          </div>
+
+          <div id="cmd-grid" class="cmd-grid"></div>
+        </div>
+      </section>
+
+      <!-- Economy & Ledger Guarantees -->
+      <section id="economy" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <h2>Accounting-First Economy</h2>
+              <p class="section-sub">
+                Built like a real ledger so balances stay conserved over multi-year server
+                lifespans with zero pay-to-win shortcuts.
+              </p>
+            </div>
+          </div>
+
+          <div class="spec-grid">
+            <article class="spec-card">
+              <h3>Exact Integer Minor Units</h3>
+              <ul class="spec-list">
+                <li><strong>Shards (<code>SHD</code>):</strong> <code>1 SHD = 100 flecks</code> (2 display decimals, exact <code>bigint</code>).</li>
+                <li><strong>Bullion (<code>BLN</code>):</strong> <code>1 BLN = 1,000,000 micro-bars</code> (4 display decimals, minted by smelting <em>Oxblood Core</em>).</li>
+                <li>Floating-point arithmetic is banned across all currency, tax, fee, and capacity paths.</li>
+              </ul>
+            </article>
+
+            <article class="spec-card">
+              <h3>Built-In Deflationary Sinks</h3>
+              <ul class="spec-list">
+                <li><strong>1% Transfer Burn:</strong> <code>TRANSFER_FEE_BPS = 100</code> (min 1 minor unit) burned directly to <code>system:sink_burn</code>.</li>
+                <li><strong>4% Smelting Cut + Fuel:</strong> Refining burns Shard fuel and 4% of gross output.</li>
+                <li><strong>Quadratic Vault Tiers:</strong> Upgrading to tier <em>t</em> burns <code>250 × t² SHD</code> to expand capacity to <code>500 × t² SHD</code>.</li>
+              </ul>
+            </article>
+
+            <article class="spec-card">
+              <h3>Tamper-Resistant Storage</h3>
+              <ul class="spec-list">
+                <li>SQLite WAL with <code>BEGIN IMMEDIATE</code> transactions and <code>defaultSafeIntegers(true)</code>.</li>
+                <li>Append-only triggers abort any <code>UPDATE</code> or <code>DELETE</code> on <code>ledger_entries</code>.</li>
+                <li><code>/audit-supply</code> independently verifies account sums, ledger sums, per-tx sums, and account-to-ledger reconciliation.</li>
+              </ul>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Architecture -->
+      <section id="architecture" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <h2>Two Deployment Modes, One Core</h2>
+              <p class="section-sub">
+                Run in 60 seconds on any Node.js 22 panel via <code>@watispro1/lumenkit</code>, or
+                deploy behind Caddy TLS 1.3 and the Go 1.24 Ed25519 verifier on a VPS.
+              </p>
+            </div>
+          </div>
+
+          <div class="spec-grid">
+            <article class="spec-card">
+              <h3>FadeHost / Node.js Panel (LumenKit)</h3>
+              <ul class="spec-list">
+                <li>Built on <a href="https://github.com/watispro1/LumenKit" target="_blank" rel="noopener noreferrer">@watispro1/lumenkit</a> with <code>GatewayIntentBits.Guilds</code> only.</li>
+                <li>Auto-deploys all 11 commands on startup via <code>deployCommands()</code>.</li>
+                <li>Zero open ports, zero public domain, and typed quick-action buttons.</li>
+              </ul>
+              <pre class="code-block"><code>npm ci &amp;&amp; npm run build &amp;&amp; npm start</code></pre>
+            </article>
+
+            <article class="spec-card">
+              <h3>Single-VPS HTTP Edge (Docker Compose)</h3>
+              <ul class="spec-list">
+                <li>Caddy 2 terminates TLS 1.3 and allowlists only <code>/interactions</code> and <code>/healthz</code>.</li>
+                <li>Zero-dep Go 1.24 <code>ed25519_verifier</code> checks signatures, replay window, and 1 MiB body limit.</li>
+                <li>Node Core stays strictly bound to <code>127.0.0.1:8080</code> inside a shared loopback namespace.</li>
+              </ul>
+              <pre class="code-block"><code>cp .env.example .env &amp;&amp; docker compose up -d --build</code></pre>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span>Cinderlode · Zero Pay-to-Win Economy Bot · Built on TypeScript, SQLite WAL &amp; LumenKit</span>
+        <div class="footer-links">
+          <a href="https://github.com/watispro1/Cinderlode" target="_blank" rel="noopener noreferrer">Cinderlode Repo</a>
+          <a href="https://github.com/watispro1/LumenKit" target="_blank" rel="noopener noreferrer">LumenKit Plugin System</a>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Native accessible Deploy Modal (<dialog>) -->
+    <dialog id="deploy-dialog" class="deploy-dialog" aria-labelledby="deploy-dialog-title">
+      <div class="dialog-head">
+        <h3 id="deploy-dialog-title">Deploy Cinderlode on FadeHost</h3>
+        <button id="close-deploy-modal" class="btn btn-secondary btn-sm" type="button">Close</button>
+      </div>
+      <ol class="dialog-steps">
+        <li>Create an app in the Discord Developer Portal and invite it with <code>bot</code> + <code>applications.commands</code> (never <code>Administrator</code>).</li>
+        <li>Set Node.js to <strong>22</strong> on FadeHost and clone <code>https://github.com/watispro1/Cinderlode</code>.</li>
+        <li>Add a <code>.env</code> file with your credentials and start the bot:</li>
+      </ol>
+      <pre class="code-block"><code>DISCORD_BOT_TOKEN=your_bot_token_here
+DISCORD_DEV_GUILD_ID=your_server_id
+DB_URL=./data/cinderlode.db</code></pre>
+      <pre class="code-block"><code>npm ci &amp;&amp; npm run build &amp;&amp; npm start</code></pre>
+    </dialog>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>
