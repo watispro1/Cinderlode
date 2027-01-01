@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   type APIEmbed,
   type APIInteractionResponse,
@@ -12,6 +14,40 @@ import {
   dispatchCommand,
 } from './commands.js';
 import { errorReply } from './embeds.js';
+
+const PIXEL_ASSET_DIR = path.resolve(process.cwd(), 'assets', 'pixel');
+const SAFE_FILENAME_RE = /^[a-z0-9_.-]+\.(?:gif|png)$/i;
+
+export interface PixelAttachment {
+  readonly attachment: string;
+  readonly name: string;
+}
+
+/**
+ * Scans embed `thumbnail.url` and `image.url` for `attachment://<file>` references
+ * and resolves existing pixel assets from `assets/pixel/` safely (no path traversal).
+ */
+export function collectPixelAttachments(embeds: readonly APIEmbed[] | undefined): PixelAttachment[] {
+  if (!embeds || embeds.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const files: PixelAttachment[] = [];
+  for (const embed of embeds) {
+    const urls = [embed.thumbnail?.url, embed.image?.url];
+    for (const url of urls) {
+      if (!url || !url.startsWith('attachment://')) continue;
+      const name = url.slice('attachment://'.length);
+      if (seen.has(name) || !SAFE_FILENAME_RE.test(name)) continue;
+      const fullPath = path.join(PIXEL_ASSET_DIR, name);
+      if (fs.existsSync(fullPath)) {
+        seen.add(name);
+        files.push({ attachment: fullPath, name });
+      }
+    }
+  }
+  return files;
+}
 
 export interface GatewayOption {
   readonly name: string;
@@ -154,19 +190,25 @@ export async function handleGatewaySlashInteraction(
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const rawJson = dispatchCommand(ctx, store, nowMs(), rngInt);
       const payload = extractReplyPayload(JSON.parse(rawJson) as APIInteractionResponse);
+      const files = collectPixelAttachments(payload.embeds);
       // editReply does not accept `flags` on an already-deferred ephemeral message
       const editPayload: Record<string, unknown> = {};
       if (payload.content !== undefined) editPayload['content'] = payload.content;
       if (payload.embeds !== undefined) editPayload['embeds'] = payload.embeds;
+      if (files.length > 0) editPayload['files'] = files;
       await interaction.editReply(editPayload);
       return;
     }
 
     const rawJson = dispatchCommand(ctx, store, nowMs(), rngInt);
     const payload = extractReplyPayload(JSON.parse(rawJson) as APIInteractionResponse);
+    const files = collectPixelAttachments(payload.embeds);
     const replyPayload: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
     if (extraComponents && extraComponents.length > 0) {
       replyPayload['components'] = extraComponents;
+    }
+    if (files.length > 0) {
+      replyPayload['files'] = files;
     }
     await interaction.reply(replyPayload);
   } catch (err) {

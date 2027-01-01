@@ -23,6 +23,7 @@ import {
 } from '../discord/commands.js';
 import {
   type GatewaySlashInteraction,
+  collectPixelAttachments,
   handleGatewaySlashInteraction,
 } from '../discord/gateway-handler.js';
 import type { SqliteLedgerStore } from '../storage/sqlite-store.js';
@@ -154,10 +155,13 @@ export function createCinderlodePlugin(options: CinderlodePluginOptions) {
 
       const raw = JSON.parse(dispatchCommand(ctx, store, clock(), rng)) as APIInteractionResponse;
       const data = 'data' in raw && raw.data ? (raw.data as Record<string, unknown>) : {};
+      const embeds = Array.isArray(data['embeds']) ? (data['embeds'] as import('discord-api-types/v10').APIEmbed[]) : undefined;
+      const files = collectPixelAttachments(embeds);
       const components = buildActionComponents(cmdName, params.depth >= 1 ? params.depth : 1);
       await interaction.reply({
         ...data,
         ...(components ? { components } : {}),
+        ...(files.length > 0 ? { files } : {}),
       });
     },
   });

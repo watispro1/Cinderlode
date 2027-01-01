@@ -14,6 +14,7 @@ import {
 } from '../domain/economy.js';
 import { EconError, StoreError } from '../domain/errors.js';
 import { ORE_LABELS, type OreCode } from '../domain/mining.js';
+import { NPCS, isNpcId, listNpcs, pickNpcQuote } from '../domain/npcs.js';
 import { isOreCode } from '../domain/smelting.js';
 import {
   type CurrencyAuditReport,
@@ -106,6 +107,24 @@ export const COMMAND_DEFINITIONS: readonly RESTPostAPIChatInputApplicationComman
         choices: [
           { name: 'Status', value: 'status' },
           { name: 'Upgrade Tier', value: 'upgrade' },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'npc',
+    type: ApplicationCommandType.ChatInput,
+    description: 'Meet Cinderlode underground NPCs (Foreman Kael, Assayer Vex, Vaultkeeper Orin).',
+    options: [
+      {
+        name: 'character',
+        type: ApplicationCommandOptionType.String,
+        description: 'Specific NPC to talk to (omit to view all NPCs).',
+        required: false,
+        choices: [
+          { name: 'Foreman Kael — Shaft Foreman', value: 'foreman_kael' },
+          { name: 'Assayer Vex — Foundry Smelter', value: 'assayer_vex' },
+          { name: 'Vaultkeeper Orin — Ledger Warden', value: 'vaultkeeper_orin' },
         ],
       },
     ],
@@ -258,6 +277,8 @@ function executeCommand(
         color: COLORS.obsidian,
         title: isSelf ? 'Vault & Ledger Balance' : `Ledger Balance — <@${targetId}>`,
         description: `Vault Tier **${snap.vaultTier}** · Capacity **${formatMinor('SHD', snap.vaultCap)}**`,
+        thumbnailUrl: 'attachment://npc_vaultkeeper_orin.gif',
+        footerText: `Vaultkeeper Orin — "${pickNpcQuote('vaultkeeper_orin', nowMs)}"`,
         fields: [
           { name: 'Shard Wallet', value: formatMinor('SHD', snap.shdWallet), inline: true },
           { name: 'Bank Vault', value: formatMinor('SHD', snap.shdBank), inline: true },
@@ -285,6 +306,8 @@ function executeCommand(
         color: COLORS.obsidian,
         title: isSelf ? 'Satchel & Mining Rig' : `Satchel — <@${targetId}>`,
         description: oreLines,
+        thumbnailUrl: 'attachment://npc_foreman_kael.gif',
+        footerText: `Foreman Kael — "${pickNpcQuote('foreman_kael', nowMs)}"`,
         fields: [
           { name: 'Vein Stamina', value: `${snap.stamina}/100`, inline: true },
           { name: 'Pickaxe Heat', value: `${snap.heat}%`, inline: true },
@@ -315,6 +338,8 @@ function executeCommand(
         color: COLORS.copper,
         title: `Furnace Refining — ${out.oreLabel}`,
         description: `Smelted **${out.quantity.toString()}× ${out.oreLabel}** into **${formatMinor(out.outputCurrency, out.netOutputMinor)}**.`,
+        thumbnailUrl: 'attachment://anim_smelter_furnace.gif',
+        footerText: `Assayer Vex — "${pickNpcQuote('assayer_vex', nowMs)}"`,
         fields: [
           { name: 'Fuel Burned', value: formatMinor('SHD', out.fuelCostShdMinor), inline: true },
           { name: `Refining Fee (${feePct}%)`, value: formatMinor(out.outputCurrency, out.feeMinor), inline: true },
@@ -340,6 +365,8 @@ function executeCommand(
           color: COLORS.copper,
           title: `Bank Vault Upgraded — Tier ${out.newTier}`,
           description: `Burned **${formatMinor('SHD', out.costMinor)}** to reinforce your vault.`,
+          thumbnailUrl: 'attachment://npc_vaultkeeper_orin.gif',
+          footerText: `Vaultkeeper Orin — "${pickNpcQuote('vaultkeeper_orin', nowMs)}"`,
           fields: [
             { name: 'New Capacity', value: formatMinor('SHD', out.newCap), inline: true },
             { name: 'Shard Wallet', value: formatMinor('SHD', out.newWallet), inline: true },
@@ -356,10 +383,47 @@ function executeCommand(
         color: COLORS.obsidian,
         title: `Bank Vault — Tier ${snap.vaultTier}`,
         description: `Stored **${formatMinor('SHD', snap.shdBank)}** / **${formatMinor('SHD', snap.vaultCap)}**`,
+        thumbnailUrl: 'attachment://npc_vaultkeeper_orin.gif',
+        footerText: `Vaultkeeper Orin — "${pickNpcQuote('vaultkeeper_orin', nowMs)}"`,
         fields: [
           { name: 'Next Upgrade', value: nextText, inline: false },
           { name: 'Shard Wallet', value: formatMinor('SHD', snap.shdWallet), inline: true },
         ],
+      });
+    }
+
+    case 'npc': {
+      const rawChar = ctx.options.get('character');
+      const charStr = typeof rawChar === 'string' ? rawChar.trim() : '';
+      if (charStr.length > 0) {
+        if (!isNpcId(charStr)) {
+          throw new EconError('InvalidInput', `Unknown NPC "${charStr}".`);
+        }
+        const npc = NPCS[charStr];
+        return embedReply({
+          ephemeral: false,
+          color: COLORS.copper,
+          title: `${npc.name} — ${npc.title}`,
+          description: `${npc.bio}\n\n*"${pickNpcQuote(npc.id, rngInt(100))}"*`,
+          imageUrl: `attachment://${npc.portraitGif}`,
+          fields: [
+            { name: 'Station', value: npc.station, inline: true },
+            { name: 'Commands', value: npc.relatedCommands.join(', '), inline: true },
+          ],
+        });
+      }
+
+      return embedReply({
+        ephemeral: false,
+        color: COLORS.obsidian,
+        title: 'Cinderlode Subterranean Crew',
+        description: 'Run `/npc character:<name>` to speak with any crew member and inspect their station.',
+        thumbnailUrl: 'attachment://cinderlode_avatar.gif',
+        fields: listNpcs().map((npc) => ({
+          name: `${npc.name} — ${npc.title}`,
+          value: `${npc.station}\nCommands: ${npc.relatedCommands.join(', ')}`,
+          inline: false,
+        })),
       });
     }
 
@@ -371,6 +435,8 @@ function executeCommand(
         color: COLORS.copper,
         title: 'Daily Stipend Claimed',
         description: `Minted **${formatMinor('SHD', out.rewardMinor)}** (Streak Day **${out.newStreak}**, +${bonusPct}%).`,
+        thumbnailUrl: 'attachment://cinderlode_avatar.gif',
+        footerText: `Vaultkeeper Orin — "${pickNpcQuote('vaultkeeper_orin', nowMs)}"`,
         fields: [{ name: 'Wallet Balance', value: formatMinor('SHD', out.newWallet), inline: true }],
       });
     }
@@ -385,6 +451,8 @@ function executeCommand(
         color: COLORS.copper,
         title: `Vein Extraction — Depth ${out.depth}`,
         description: `Extracted **${out.oreQty.toString()}× ${out.oreLabel}** and **${formatMinor('SHD', out.shardYieldMinor)}**.`,
+        thumbnailUrl: 'attachment://anim_mining_vein.gif',
+        footerText: `Foreman Kael — "${pickNpcQuote('foreman_kael', nowMs)}"`,
         fields: [
           { name: 'Vein Stamina', value: `${out.newStamina}/100`, inline: true },
           { name: 'Pickaxe Heat', value: `${out.newHeat}%${heatNote}`, inline: true },
