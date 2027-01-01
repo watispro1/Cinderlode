@@ -31,7 +31,7 @@ describe('Cinderlode @watispro1/lumenkit plugin', () => {
         }),
       );
 
-      // 1. All 10 slash commands exposed for LumenKit deployCommands()
+      // 1. All 11 slash commands exposed for LumenKit deployCommands()
       const payloads = lumen.getSlashCommandPayloads();
       expect(payloads.map((p) => p.name)).toEqual([
         'balance',
@@ -40,6 +40,7 @@ describe('Cinderlode @watispro1/lumenkit plugin', () => {
         'inventory',
         'smelt',
         'vault',
+        'npc',
         'deposit',
         'withdraw',
         'transfer',
@@ -61,7 +62,7 @@ describe('Cinderlode @watispro1/lumenkit plugin', () => {
       expect(dm.replies.length).toBeGreaterThan(0);
       expect(() => store.balance(aliceIds.shdWallet)).toThrowError('Account not found');
 
-      // 3. /daily mints 100.00 SHD
+      // 3. /daily mints 100.00 SHD and attaches animated avatar GIF
       const daily = createMockSlashInteraction('daily', {
         guildId: 'guild-1',
         userId: 'alice',
@@ -70,15 +71,29 @@ describe('Cinderlode @watispro1/lumenkit plugin', () => {
       expect(daily.replies).toHaveLength(1);
       expect(store.balance(aliceIds.shdWallet)).toBe(10_000n);
 
-      // 4. /mine extracts ore and attaches typed LumenKit quick-action buttons
+      // 4. /mine extracts ore and attaches typed LumenKit quick-action buttons + animated mining GIF
       const mine = createMockSlashInteraction('mine', {
         guildId: 'guild-1',
         userId: 'alice',
         optionValues: { depth: 1 },
       });
       await lumen.handleInteraction(mine.interaction);
-      const minePayload = mine.replies[0]?.payload as { components?: unknown[] };
+      const minePayload = mine.replies[0]?.payload as {
+        components?: unknown[];
+        files?: Array<{ name: string }>;
+      };
       expect(minePayload.components).toHaveLength(1);
+      expect(minePayload.files?.[0]?.name).toBe('anim_mining_vein.gif');
+
+      // 4b. /npc displays animated Assayer Vex portrait GIF
+      const npc = createMockSlashInteraction('npc', {
+        guildId: 'guild-1',
+        userId: 'alice',
+        optionValues: { character: 'assayer_vex' },
+      });
+      await lumen.handleInteraction(npc.interaction);
+      const npcPayload = npc.replies[0]?.payload as { files?: Array<{ name: string }> };
+      expect(npcPayload.files?.[0]?.name).toBe('npc_assayer_vex.gif');
 
       // Clicking "Mine Depth 1 Again" button executes mining through LumenKit defineComponent
       const mineBtn = createMockButtonInteraction(
