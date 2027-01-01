@@ -20,6 +20,9 @@ export interface EmbedReplyOptions {
   readonly title: string;
   readonly description: string;
   readonly fields?: APIEmbedField[];
+  readonly thumbnailUrl?: string;
+  readonly imageUrl?: string;
+  readonly footerText?: string;
 }
 
 export function embedReply(opts: EmbedReplyOptions): APIInteractionResponse {
@@ -28,6 +31,9 @@ export function embedReply(opts: EmbedReplyOptions): APIInteractionResponse {
     title: opts.title,
     description: opts.description,
     ...(opts.fields && opts.fields.length > 0 ? { fields: opts.fields } : {}),
+    ...(opts.thumbnailUrl ? { thumbnail: { url: opts.thumbnailUrl } } : {}),
+    ...(opts.imageUrl ? { image: { url: opts.imageUrl } } : {}),
+    ...(opts.footerText ? { footer: { text: opts.footerText } } : {}),
   };
   return {
     type: InteractionResponseType.ChannelMessageWithSource,

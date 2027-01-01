@@ -137,6 +137,20 @@ CREATE INDEX IF NOT EXISTS idx_ledger_guild_currency ON ledger_entries (guild_id
 CREATE INDEX IF NOT EXISTS idx_accounts_guild_currency ON accounts (guild_id, currency_code);
 `;
 
+const MIGRATION_3_SQL = `
+CREATE TRIGGER IF NOT EXISTS trg_ledger_entries_no_update
+BEFORE UPDATE ON ledger_entries
+BEGIN
+  SELECT RAISE(ABORT, 'ledger_entries is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_entries_no_delete
+BEFORE DELETE ON ledger_entries
+BEGIN
+  SELECT RAISE(ABORT, 'ledger_entries is append-only');
+END;
+`;
+
 export function migrateSqlite(db: Database.Database): void {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
@@ -169,5 +183,16 @@ export function migrateSqlite(db: Database.Database): void {
       );
     });
     applyV2.immediate();
+  }
+
+  if (!hasVersion(3)) {
+    const applyV3 = db.transaction(() => {
+      db.exec(MIGRATION_3_SQL);
+      db.prepare('INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)').run(
+        3,
+        BigInt(Date.now()),
+      );
+    });
+    applyV3.immediate();
   }
 }
