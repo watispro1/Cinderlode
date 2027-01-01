@@ -111,7 +111,7 @@ Discord Interactions Webhook (HTTPS TLS 1.3)
 2. **System Treasury Accounts:** Minting debits `system:faucet_mint`; burning credits `system:sink_burn`. Only `system_mint` accounts are permitted to hold a negative balance.
 3. **Pre-Balance Validation:** Every write verifies `guild_id`, `currency_code`, and `is_frozen === 0` before checking balances or vault capacities.
 4. **Atomic Idempotency:** Mutating interactions execute ledger writes and `idempotency_keys` inserts inside the same SQLite `BEGIN IMMEDIATE` transaction. Duplicate Discord webhook retries for the same `(guild_id, interaction_id)` return the cached response without double-spending.
-5. **Exact Fee Conservation:** `splitFee(amount, feeBps)` computes `fee = (amount * BigInt(feeBps)) / 10000n` and `net = amount - fee`, guaranteeing `net + fee === amount` across all inputs.
+5. **Exact Fee Conservation:** `splitFee(amount, feeBps, minFeeMinor)` computes `rawFee = (amount * BigInt(feeBps)) / 10000n`, enforces `minFeeMinor` when `feeBps > 0`, requires `amount > fee`, and sets `net = amount - fee`, guaranteeing `net + fee === amount` across all inputs.
 
 ---
 
@@ -121,13 +121,13 @@ Discord Interactions Webhook (HTTPS TLS 1.3)
 
 | Command | Status | Behavior |
 | --- | --- | --- |
-| `/balance [user]` | **Live** | Shows Wallet `SHD`, Vault `SHD` (with capacity), and `BLN` balances. |
-| `/daily` | **Live** | Claims 24h Shard stipend with `+5%`/day streak bonus (capped at `+50%` at day 10). |
-| `/mine` | **Live** | Spends Vein Stamina (max 100, regens 1 per 6m), tracks Pickaxe Heat (overheat `>90%`), extracts raw ore (`Copper Ore`, `Iron Slag`, `Deep Quartz`, `Oxblood Core`) into inventory. |
-| `/deposit <amount>` | **Live** | Moves `SHD` from Wallet to Vault subject to Vault capacity. |
-| `/withdraw <amount>` | **Live** | Moves `SHD` from Vault to Wallet. |
-| `/transfer <user> <amount>` | **Live** | Transfers `SHD` between players with a `1%` fee burned to `system:sink_burn`. |
-| `/audit-supply` | **Live** | (`Manage Server` only) Verifies `SUM(balance_minor) == 0n` and `SUM(ledger_entries.amount_minor) == 0n` per currency for the guild. |
+| `/balance [user]` | **Live** | Shows Wallet `SHD`, Vault `SHD` (with capacity), `BLN`, escrow, and ore inventory. |
+| `/daily` | **Live** | Rolling 24-hour Shard stipend (`100.00 SHD` base) with `+5%`/day streak bonus after day 1 (reaching the `+50%` cap on **day 11**; streak preserved within a 48-hour window). |
+| `/mine [depth]` | **Live** | Spends Vein Stamina (max 100, regens 1 per 6m), tracks Pickaxe Heat (overheat `>90%`), extracts raw ore (`Copper Ore`, `Iron Slag`, `Deep Quartz`, `Oxblood Core`) into inventory. |
+| `/deposit <amount>` | **Live** | Moves `SHD` from Wallet to Vault subject to Vault capacity (`all` supported). |
+| `/withdraw <amount>` | **Live** | Moves `SHD` from Vault to Wallet (`all` supported). |
+| `/transfer <user> <currency> <amount>` | **Live** | Transfers `SHD` or `BLN` between players with a `1%` fee (`TRANSFER_FEE_BPS = 100`, minimum `1` minor unit) burned to `system:sink_burn`. Self-transfers are rejected. |
+| `/audit-supply` | **Live** | (`Manage Server` only; uses deferred Discord response) Independently verifies account balance zero-sum, ledger entry zero-sum, per-transaction zero-sum, account-to-ledger reconciliation, non-mint non-negativity, and ledger references for `SHD` and `BLN`. |
 
 ### 4.1 Hard Stability Gate
 

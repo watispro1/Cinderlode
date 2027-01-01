@@ -8,11 +8,20 @@ import { EconError } from '../../src/domain/errors.js';
 import { validateLegs } from '../../src/domain/ledger.js';
 
 describe('currency bigint math', () => {
-  it('computes exact floor basis-point fees', () => {
+  it('computes exact floor basis-point fees and optional minimum fee floor', () => {
     expect(splitFee(10_000n, 250)).toEqual({ netMinor: 9_750n, feeMinor: 250n });
     expect(splitFee(101n, 50)).toEqual({ netMinor: 101n, feeMinor: 0n });
     expect(splitFee(5_000n, 0)).toEqual({ netMinor: 5_000n, feeMinor: 0n });
     expect(splitFee(5_000n, 10_000)).toEqual({ netMinor: 0n, feeMinor: 5_000n });
+
+    // 1% fee with 1 minor-unit minimum floor
+    expect(splitFee(1_000n, 100, 1n)).toEqual({ netMinor: 990n, feeMinor: 10n });
+    expect(splitFee(50n, 100, 1n)).toEqual({ netMinor: 49n, feeMinor: 1n });
+    expect(splitFee(2n, 100, 1n)).toEqual({ netMinor: 1n, feeMinor: 1n });
+    expect(splitFee(0n, 100, 1n)).toEqual({ netMinor: 0n, feeMinor: 0n });
+    expect(() => splitFee(1n, 100, 1n)).toThrowError(
+      expect.objectContaining({ code: 'FeeExceedsAmount' }),
+    );
   });
 
   it('handles i64.MAX and values > Number.MAX_SAFE_INTEGER with zero precision loss', () => {

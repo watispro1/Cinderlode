@@ -110,7 +110,7 @@ describe('Cinderlode playable-loop slash commands & idempotency', () => {
       expect(wd.status).toBe(200);
       expect(store.balance(aliceIds.shdWallet)).toBe(2_500n);
 
-      // 4. /transfer 10.00 SHD to bob + duplicate replay
+      // 4. /transfer 10.00 SHD to bob (1% fee = 0.10 SHD burned to sink, 9.90 SHD to bob) + replay
       const xfer = handleInteraction(
         makeCmd('ix-xfer-1', 'transfer', [
           { name: 'user', type: ApplicationCommandOptionType.User, value: 'bob' },
@@ -124,7 +124,9 @@ describe('Cinderlode playable-loop slash commands & idempotency', () => {
       expect(xfer.status).toBe(200);
       const xferJson = JSON.parse(xfer.body);
       expect(xferJson.data.flags).toBeUndefined(); // public receipt
-      expect(store.balance(bobIds.shdWallet)).toBe(1_000n);
+      expect(store.balance(bobIds.shdWallet)).toBe(990n); // 9.90 SHD net
+      expect(store.balance(aliceIds.shdSink)).toBe(10n); // 0.10 SHD burned
+      expect(store.balance(aliceIds.shdWallet)).toBe(1_500n); // 25.00 - 10.00
 
       const xferReplay = handleInteraction(
         makeCmd('ix-xfer-1', 'transfer', [
@@ -137,7 +139,48 @@ describe('Cinderlode playable-loop slash commands & idempotency', () => {
         rngFn,
       );
       expect(xferReplay.body).toBe(xfer.body);
-      expect(store.balance(bobIds.shdWallet)).toBe(1_000n);
+      expect(store.balance(bobIds.shdWallet)).toBe(990n);
+
+      // Tiny transfer (0.50 SHD) burns minimum 0.01 SHD (1 fleck) and delivers 0.49 SHD
+      const xferTiny = handleInteraction(
+        makeCmd('ix-xfer-tiny', 'transfer', [
+          { name: 'user', type: ApplicationCommandOptionType.User, value: 'bob' },
+          { name: 'currency', type: ApplicationCommandOptionType.String, value: 'SHD' },
+          { name: 'amount', type: ApplicationCommandOptionType.String, value: '0.50' },
+        ]),
+        store,
+        nowFn,
+        rngFn,
+      );
+      expect(JSON.parse(xferTiny.body).data.embeds[0].color).toBe(COLORS.copper);
+      expect(store.balance(bobIds.shdWallet)).toBe(1_039n); // 990 + 49
+      expect(store.balance(aliceIds.shdSink)).toBe(11n); // 10 + 1
+
+      // 0.01 SHD transfer is rejected because min fee (0.01 SHD) would leave 0 for recipient
+      const xferTooSmall = handleInteraction(
+        makeCmd('ix-xfer-too-small', 'transfer', [
+          { name: 'user', type: ApplicationCommandOptionType.User, value: 'bob' },
+          { name: 'currency', type: ApplicationCommandOptionType.String, value: 'SHD' },
+          { name: 'amount', type: ApplicationCommandOptionType.String, value: '0.01' },
+        ]),
+        store,
+        nowFn,
+        rngFn,
+      );
+      expect(JSON.parse(xferTooSmall.body).data.embeds[0].color).toBe(COLORS.oxblood);
+
+      // Self-transfer is rejected
+      const xferSelf = handleInteraction(
+        makeCmd('ix-xfer-self', 'transfer', [
+          { name: 'user', type: ApplicationCommandOptionType.User, value: 'alice' },
+          { name: 'currency', type: ApplicationCommandOptionType.String, value: 'SHD' },
+          { name: 'amount', type: ApplicationCommandOptionType.String, value: '1.00' },
+        ]),
+        store,
+        nowFn,
+        rngFn,
+      );
+      expect(JSON.parse(xferSelf.body).data.embeds[0].color).toBe(COLORS.oxblood);
 
       // 5. /balance self (ephemeral) vs other (public)
       const balSelf = handleInteraction(makeCmd('ix-bal-1', 'balance'), store, nowFn, rngFn);
@@ -153,7 +196,7 @@ describe('Cinderlode playable-loop slash commands & idempotency', () => {
       );
       expect(JSON.parse(balBob.body).data.flags).toBeUndefined();
 
-      // 6. /audit-supply denied without Manage Server (0x20), allowed with "32"
+      // 6. /audit-supply denied without Manage Server (0x20), allowed with "32" (sync fallback when no token)
       const auditDenied = handleInteraction(
         makeCmd('ix-audit-1', 'audit-supply', [], { permissions: '8' }),
         store,
@@ -170,8 +213,11 @@ describe('Cinderlode playable-loop slash commands & idempotency', () => {
       );
       const auditJson = JSON.parse(auditOk.body);
       expect(auditJson.data.embeds[0].color).toBe(COLORS.copper);
-      expect(auditJson.data.embeds[0].description).toContain('0.00 SHD');
-      expect(auditJson.data.embeds[0].description).toContain('0.0000 BLN');
+      expect(auditJson.data.embeds[0].fields[0].value).toContain('Account drift: **0.00 SHD**');
+      expect(auditJson.data.embeds[0].fields[0].value).toContain('Ledger drift: **0.00 SHD**');
+      expect(auditJson.data.embeds[0].fields[0].value).toContain('Unbalanced txs: **0**');
+      expect(auditJson.data.embeds[0].fields[0].value).toContain('Acct/ledger mismatches: **0**');
+      expect(auditJson.data.embeds[0].fields[1].value).toContain('Account drift: **0.0000 BLN**');
     } finally {
       store.close();
     }

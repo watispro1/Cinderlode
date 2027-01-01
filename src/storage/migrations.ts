@@ -131,6 +131,12 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys (expires_at_ms);
 `;
 
+const MIGRATION_2_SQL = `
+ALTER TABLE jobs_and_streaks ADD COLUMN last_daily_at_ms BIGINT;
+CREATE INDEX IF NOT EXISTS idx_ledger_guild_currency ON ledger_entries (guild_id, currency_code);
+CREATE INDEX IF NOT EXISTS idx_accounts_guild_currency ON accounts (guild_id, currency_code);
+`;
+
 export function migrateSqlite(db: Database.Database): void {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
@@ -140,19 +146,28 @@ export function migrateSqlite(db: Database.Database): void {
     'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms BIGINT NOT NULL);',
   );
 
-  const row = db
-    .prepare('SELECT version FROM schema_migrations WHERE version = 1')
-    .get();
-  if (row) {
-    return;
+  const hasVersion = (v: number): boolean =>
+    db.prepare('SELECT version FROM schema_migrations WHERE version = ?').get(v) !== undefined;
+
+  if (!hasVersion(1)) {
+    const applyV1 = db.transaction(() => {
+      db.exec(MIGRATION_1_SQL);
+      db.prepare('INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)').run(
+        1,
+        BigInt(Date.now()),
+      );
+    });
+    applyV1.immediate();
   }
 
-  const applyV1 = db.transaction(() => {
-    db.exec(MIGRATION_1_SQL);
-    db.prepare('INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)').run(
-      1,
-      BigInt(Date.now()),
-    );
-  });
-  applyV1.immediate();
+  if (!hasVersion(2)) {
+    const applyV2 = db.transaction(() => {
+      db.exec(MIGRATION_2_SQL);
+      db.prepare('INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)').run(
+        2,
+        BigInt(Date.now()),
+      );
+    });
+    applyV2.immediate();
+  }
 }

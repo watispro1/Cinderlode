@@ -20,33 +20,49 @@ describe('economy rules (daily, vault, permissions)', () => {
     expect(isNextUtcDay(20261229, 20261231)).toBe(false);
   });
 
-  it('computes daily streak rewards (+5%/day capped at +50% on day 10) and rejects same-day claim', () => {
-    const day1 = computeDaily(null, 20261230, 0);
+  it('enforces rolling 24-hour cooldown, 48-hour streak window, and +50% cap on day 11', () => {
+    const t0 = Date.UTC(2026, 11, 30, 23, 55, 0); // 23:55 UTC
+    const H24 = 86_400_000;
+    const H48 = 172_800_000;
+
+    const day1 = computeDaily(null, t0, 0);
     expect(day1.newStreak).toBe(1);
     expect(day1.rewardMinor).toBe(10_000n); // 100.00 SHD
+    expect(day1.nextClaimAtMs).toBe(t0 + H24);
 
-    const day2 = computeDaily(20261230, 20261231, 1);
+    // Midnight crossing 10 minutes later (00:05 UTC next day) MUST be rejected
+    expect(() => computeDaily(t0, t0 + 10 * 60_000, 1)).toThrowError(
+      expect.objectContaining({ code: 'AlreadyClaimedToday' }),
+    );
+
+    // 1 ms before 24h MUST be rejected
+    expect(() => computeDaily(t0, t0 + H24 - 1, 1)).toThrowError(EconError);
+
+    // Clock regression (nowMs < lastDailyAtMs) MUST be rejected
+    expect(() => computeDaily(t0, t0 - 5_000, 1)).toThrowError(EconError);
+
+    // Exactly 24h later succeeds and increments streak
+    const day2 = computeDaily(t0, t0 + H24, 1);
     expect(day2.newStreak).toBe(2);
     expect(day2.rewardMinor).toBe(10_500n); // +5%
 
-    const day10 = computeDaily(20261230, 20261231, 9);
+    // Claiming at exactly 48h preserves streak
+    const day10 = computeDaily(t0, t0 + H48, 9);
     expect(day10.newStreak).toBe(10);
     expect(day10.rewardMinor).toBe(14_500n); // (10-1)*5% = +45%
 
-    const day11 = computeDaily(20261230, 20261231, 10);
+    // Day 11 reaches the +50% cap
+    const day11 = computeDaily(t0, t0 + H24, 10);
     expect(day11.newStreak).toBe(11);
-    expect(day11.rewardMinor).toBe(15_000n); // capped at +50%
+    expect(day11.rewardMinor).toBe(15_000n); // +50% cap
 
-    const day25 = computeDaily(20261230, 20261231, 24);
+    const day25 = computeDaily(t0, t0 + H24, 24);
     expect(day25.rewardMinor).toBe(15_000n); // still capped at +50%
 
-    // Skipped day resets streak to 1
-    const reset = computeDaily(20261228, 20261230, 8);
+    // 1 ms past 48h window resets streak to 1
+    const reset = computeDaily(t0, t0 + H48 + 1, 8);
     expect(reset.newStreak).toBe(1);
     expect(reset.rewardMinor).toBe(10_000n);
-
-    // Same day rejected
-    expect(() => computeDaily(20261230, 20261230, 1)).toThrowError(EconError);
   });
 
   it('computes progressive quadratic vault capacity and upgrade costs', () => {

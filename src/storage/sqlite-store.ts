@@ -71,9 +71,28 @@ export interface TransferParams {
   readonly currency: Currency;
   readonly amountMinor: bigint;
   readonly feeBps: number;
+  readonly minFeeMinor?: bigint;
   readonly actorUserId: string | null;
   readonly idempotencyKey: string;
   readonly nowMs: number;
+}
+
+export interface CurrencyAuditReport {
+  readonly currency: Currency;
+  readonly accountBalanceDrift: bigint;
+  readonly ledgerDrift: bigint;
+  readonly unbalancedTransactions: number;
+  readonly accountLedgerMismatches: number;
+  readonly negativeNonMintAccounts: number;
+  readonly invalidLedgerReferences: number;
+  readonly healthy: boolean;
+}
+
+export interface GuildAuditReport {
+  readonly guildId: string;
+  readonly shd: CurrencyAuditReport;
+  readonly bln: CurrencyAuditReport;
+  readonly healthy: boolean;
 }
 
 export interface MintParams {
@@ -110,6 +129,7 @@ interface AccountRow {
 interface ProgressionRow {
   daily_streak: bigint;
   last_daily_day_utc: bigint | null;
+  last_daily_at_ms: bigint | null;
   vein_stamina: bigint;
   pickaxe_heat: bigint;
   stamina_updated_ms: bigint;
@@ -306,17 +326,121 @@ export class SqliteLedgerStore {
 
   /**
    * Exact bigint sum of all ledger_entries for `(guildId, currency)`.
-   * Avoids SQLite's `SUM()` REAL float promotion on extreme sums.
+   * Retained for lightweight callers; use `auditCurrency` / `auditGuild` for full integrity checks.
    */
   public auditSupply(guildId: string, currency: Currency): bigint {
-    const stmt = this.db.prepare(
-      'SELECT amount_minor FROM ledger_entries WHERE guild_id = ? AND currency_code = ?',
-    );
-    let sum = 0n;
-    for (const row of stmt.iterate(guildId, currency) as IterableIterator<{ amount_minor: bigint }>) {
-      sum += row.amount_minor;
-    }
-    return sum;
+    return this.auditCurrency(guildId, currency).ledgerDrift;
+  }
+
+  /**
+   * Independently verifies account balances, historical ledger entries, per-transaction zero-sum,
+   * account-to-ledger reconciliation, non-mint non-negativity, and ledger account references
+   * inside a single consistent SQLite read snapshot.
+   */
+  public auditCurrency(guildId: string, currency: Currency): CurrencyAuditReport {
+    const run = this.db.transaction((): CurrencyAuditReport => {
+      let accountBalanceDrift = 0n;
+      let negativeNonMintAccounts = 0;
+      const accountBalances = new Map<string, bigint>();
+
+      const acctStmt = this.db.prepare(
+        `SELECT account_id, account_kind, balance_minor
+         FROM accounts
+         WHERE guild_id = ? AND currency_code = ?`,
+      );
+      for (const row of acctStmt.iterate(guildId, currency) as IterableIterator<{
+        account_id: string;
+        account_kind: AccountKind;
+        balance_minor: bigint;
+      }>) {
+        accountBalanceDrift += row.balance_minor;
+        accountBalances.set(row.account_id, row.balance_minor);
+        if (!allowsNegativeBalance(row.account_kind) && row.balance_minor < 0n) {
+          negativeNonMintAccounts += 1;
+        }
+      }
+
+      let ledgerDrift = 0n;
+      let invalidLedgerReferences = 0;
+      const txSums = new Map<string, bigint>();
+      const ledgerByAccount = new Map<string, bigint>();
+
+      const ledgerStmt = this.db.prepare(
+        `SELECT le.tx_id, le.account_id, le.amount_minor,
+                a.guild_id AS acct_guild_id, a.currency_code AS acct_currency
+         FROM ledger_entries le
+         LEFT JOIN accounts a ON a.account_id = le.account_id
+         WHERE le.guild_id = ? AND le.currency_code = ?`,
+      );
+      for (const row of ledgerStmt.iterate(guildId, currency) as IterableIterator<{
+        tx_id: string;
+        account_id: string;
+        amount_minor: bigint;
+        acct_guild_id: string | null;
+        acct_currency: string | null;
+      }>) {
+        ledgerDrift += row.amount_minor;
+        txSums.set(row.tx_id, (txSums.get(row.tx_id) ?? 0n) + row.amount_minor);
+        ledgerByAccount.set(
+          row.account_id,
+          (ledgerByAccount.get(row.account_id) ?? 0n) + row.amount_minor,
+        );
+        if (row.acct_guild_id !== guildId || row.acct_currency !== currency) {
+          invalidLedgerReferences += 1;
+        }
+      }
+
+      let unbalancedTransactions = 0;
+      for (const sum of txSums.values()) {
+        if (sum !== 0n) {
+          unbalancedTransactions += 1;
+        }
+      }
+
+      let accountLedgerMismatches = 0;
+      const checkedAccounts = new Set<string>([
+        ...accountBalances.keys(),
+        ...ledgerByAccount.keys(),
+      ]);
+      for (const acctId of checkedAccounts) {
+        const currentBal = accountBalances.get(acctId) ?? 0n;
+        const ledgerSum = ledgerByAccount.get(acctId) ?? 0n;
+        if (currentBal !== ledgerSum) {
+          accountLedgerMismatches += 1;
+        }
+      }
+
+      const healthy =
+        accountBalanceDrift === 0n &&
+        ledgerDrift === 0n &&
+        unbalancedTransactions === 0 &&
+        accountLedgerMismatches === 0 &&
+        negativeNonMintAccounts === 0 &&
+        invalidLedgerReferences === 0;
+
+      return {
+        currency,
+        accountBalanceDrift,
+        ledgerDrift,
+        unbalancedTransactions,
+        accountLedgerMismatches,
+        negativeNonMintAccounts,
+        invalidLedgerReferences,
+        healthy,
+      };
+    });
+    return run();
+  }
+
+  public auditGuild(guildId: string): GuildAuditReport {
+    const shd = this.auditCurrency(guildId, 'SHD');
+    const bln = this.auditCurrency(guildId, 'BLN');
+    return {
+      guildId,
+      shd,
+      bln,
+      healthy: shd.healthy && bln.healthy,
+    };
   }
 
   private hasLedgerIdempotency(idempotencyKey: string, guildId: string): boolean {
@@ -360,7 +484,7 @@ export class SqliteLedgerStore {
   private getProgressionRow(guildId: string, userId: string, nowMs: number): ProgressionRow {
     const row = this.db
       .prepare(
-        `SELECT daily_streak, last_daily_day_utc, vein_stamina, pickaxe_heat, stamina_updated_ms, vault_tier
+        `SELECT daily_streak, last_daily_day_utc, last_daily_at_ms, vein_stamina, pickaxe_heat, stamina_updated_ms, vault_tier
          FROM jobs_and_streaks WHERE guild_id = ? AND user_id = ?`,
       )
       .get(guildId, userId) as ProgressionRow | undefined;
@@ -375,6 +499,7 @@ export class SqliteLedgerStore {
     return {
       daily_streak: 0n,
       last_daily_day_utc: null,
+      last_daily_at_ms: null,
       vein_stamina: BigInt(MAX_STAMINA),
       pickaxe_heat: 0n,
       stamina_updated_ms: BigInt(nowMs),
@@ -481,13 +606,16 @@ export class SqliteLedgerStore {
   }
 
   public transferAtomic(params: TransferParams): FeeSplit {
+    if (params.fromAccountId === params.toAccountId) {
+      throw new EconError('InvalidInput', 'Cannot transfer to your own account.');
+    }
     if (params.amountMinor <= 0n) {
       throw new EconError(
         params.amountMinor === 0n ? 'ZeroAmount' : 'NegativeAmount',
         'Transfer amount must be positive.',
       );
     }
-    const split = splitFee(params.amountMinor, params.feeBps);
+    const split = splitFee(params.amountMinor, params.feeBps, params.minFeeMinor ?? 0n);
     const sinkAcct = `g:${params.guildId}:system:sink_burn:${params.currency}`;
 
     const run = this.db.transaction(() => {
@@ -732,8 +860,8 @@ export class SqliteLedgerStore {
     const run = this.db.transaction(() => {
       const prog = this.getProgressionRow(guildId, userId, nowMs);
       const today = utcDayYYYYMMDD(nowMs);
-      const prevDay = prog.last_daily_day_utc === null ? null : Number(prog.last_daily_day_utc);
-      outcome = computeDaily(prevDay, today, Number(prog.daily_streak));
+      const lastDailyAtMs = prog.last_daily_at_ms === null ? null : Number(prog.last_daily_at_ms);
+      outcome = computeDaily(lastDailyAtMs, nowMs, Number(prog.daily_streak));
 
       const posted = this.postBalancedLegsInTx(
         guildId,
@@ -748,9 +876,9 @@ export class SqliteLedgerStore {
       if (posted) {
         this.db
           .prepare(
-            'UPDATE jobs_and_streaks SET daily_streak = ?, last_daily_day_utc = ? WHERE guild_id = ? AND user_id = ?',
+            'UPDATE jobs_and_streaks SET daily_streak = ?, last_daily_day_utc = ?, last_daily_at_ms = ? WHERE guild_id = ? AND user_id = ?',
           )
-          .run(BigInt(outcome.newStreak), BigInt(today), guildId, userId);
+          .run(BigInt(outcome.newStreak), BigInt(today), BigInt(nowMs), guildId, userId);
       }
     });
     run.immediate();
