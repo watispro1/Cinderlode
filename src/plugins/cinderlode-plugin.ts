@@ -27,6 +27,7 @@ import {
   handleGatewaySlashInteraction,
 } from '../discord/gateway-handler.js';
 import type { SqliteLedgerStore } from '../storage/sqlite-store.js';
+import { createPanelComponents, renderPanel } from './panel.js';
 
 export const LEDGER_STORE_SERVICE = createServiceToken<SqliteLedgerStore>('cinderlode:ledgerStore');
 
@@ -96,6 +97,14 @@ export function createCinderlodePlugin(options: CinderlodePluginOptions) {
         ? { guards: [requirePermissions(PermissionFlagsBits.ManageGuild)] }
         : {}),
       async execute({ interaction }) {
+        if (def.name === 'panel' && interaction.guildId) {
+          const who = { guildId: interaction.guildId, userId: interaction.user.id };
+          await interaction.reply({
+            ...renderPanel({ store, clock, rng }, who, interaction.id, 'mine'),
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         const depthRaw =
           def.name === 'mine' && typeof interaction.options?.getInteger === 'function'
             ? interaction.options.getInteger('depth')
@@ -171,11 +180,11 @@ export function createCinderlodePlugin(options: CinderlodePluginOptions) {
     version: '0.2.0',
     guards: [guildOnly()],
     commands,
-    components: [actionButton],
+    components: [actionButton, ...createPanelComponents({ store, clock, rng })],
     onLoad(ctx) {
       ctx.registerService(LEDGER_STORE_SERVICE, store);
       ctx.logger.info(
-        `Cinderlode plugin loaded (${commands.length} slash commands, 1 typed button component).`,
+        `Cinderlode plugin loaded (${commands.length} slash commands, 4 component handlers).`,
       );
     },
     onError(error, info, ctx) {

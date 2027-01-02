@@ -245,6 +245,7 @@
     { syntax: '/withdraw <amount|all>', cat: 'vault', tag: 'Vault', desc: 'Atomically move Shards from your bank vault back into your circulating wallet.' },
     { syntax: '/transfer <user> <currency> <amount>', cat: 'vault', tag: 'Ledger', desc: 'Send SHD or BLN to another player with a 1% fee (min 1 minor unit) burned to system:sink_burn. Self-transfers blocked.' },
     { syntax: '/npc [character]', cat: 'crew', tag: 'Crew', desc: 'Meet Foreman Kael, Assayer Vex, and Vaultkeeper Orin with animated 16-bit pixel portraits and station guides.' },
+    { syntax: '/panel', cat: 'crew', tag: 'Panel', desc: 'Private button-and-menu control panel for mining, satchel, furnace, and vault. Only its owner can use it.' },
     { syntax: '/audit-supply', cat: 'crew', tag: 'Manage Server', desc: 'Deferred audit verifying account sums, ledger sums, per-tx zero-sum, reconciliation, and non-mint non-negativity.' },
   ];
 

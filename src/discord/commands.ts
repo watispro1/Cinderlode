@@ -185,6 +185,11 @@ export const COMMAND_DEFINITIONS: readonly RESTPostAPIChatInputApplicationComman
     ],
   },
   {
+    name: 'panel',
+    type: ApplicationCommandType.ChatInput,
+    description: 'Open your private mine, satchel, furnace, and vault control panel.',
+  },
+  {
     name: 'audit-supply',
     type: ApplicationCommandType.ChatInput,
     description: 'Verify live double-entry supply conservation (Manage Server only).',

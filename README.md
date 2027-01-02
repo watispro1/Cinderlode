@@ -4,7 +4,7 @@
 
 **Cinderlode** is a zero pay-to-win, double-entry economy Discord bot built with exact `bigint` integer accounting, append-only SQLite WAL transactions, custom 16-bit animated pixel art, and [`@watispro1/lumenkit`](https://github.com/watispro1/LumenKit).
 
-## Live Commands (11 Commands)
+## Live Commands (12 Commands)
 
 | Command | Description |
 | --- | --- |
@@ -18,6 +18,7 @@
 | `/deposit <amount>` | Move `SHD` from Wallet to Vault up to your Vault capacity (`all` supported). |
 | `/withdraw <amount>` | Move `SHD` from Vault back to Wallet (`all` supported). |
 | `/transfer <user> <currency> <amount>` | Send `SHD` or `BLN` to another player (`1%` fee, minimum `1` minor unit, burned to `system:sink_burn`). |
+| `/panel` | Private control panel with Mine, Satchel, Furnace, and Vault tabs. Runs the same logic as the commands above; only its owner can use it. |
 | `/audit-supply` | (`Manage Server` only, deferred response) Verify account balances, ledger entries, per-tx sums, reconciliation, and references across the guild. |
 
 ## Architecture
@@ -60,7 +61,7 @@ npm run build
      npm run build
      npm start
      ```
-   - On startup, LumenKit logs in and deploys all 11 commands automatically.
+   - On startup, LumenKit logs in and deploys all 12 commands automatically.
 
 ### Running via Docker (Optional)
 

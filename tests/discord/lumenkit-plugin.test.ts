@@ -16,7 +16,7 @@ import {
 import { SqliteLedgerStore, accountIds } from '../../src/storage/sqlite-store.js';
 
 describe('Cinderlode @watispro1/lumenkit plugin', () => {
-  it('registers all 10 commands, enforces LumenKit guards, handles typed buttons, and executes full economy loop offline', async () => {
+  it('registers all 12 commands, enforces LumenKit guards, handles typed buttons, and executes full economy loop offline', async () => {
     const store = SqliteLedgerStore.open(':memory:');
     const now = Date.UTC(2027, 0, 1, 12, 0, 0);
     const client = createMockClient({ ready: true });
@@ -31,7 +31,7 @@ describe('Cinderlode @watispro1/lumenkit plugin', () => {
         }),
       );
 
-      // 1. All 11 slash commands exposed for LumenKit deployCommands()
+      // 1. All 12 slash commands exposed for LumenKit deployCommands()
       const payloads = lumen.getSlashCommandPayloads();
       expect(payloads.map((p) => p.name)).toEqual([
         'balance',
@@ -44,6 +44,7 @@ describe('Cinderlode @watispro1/lumenkit plugin', () => {
         'deposit',
         'withdraw',
         'transfer',
+        'panel',
         'audit-supply',
       ]);
 
