@@ -21,23 +21,26 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Install dependencies, typecheck, test, and build Cinderlode Core
+      - name: Install dependencies, typecheck, test, and build
         run: |
           npm ci
           npm run typecheck
           npm test
           npm run build
 
-      - name: Setup Go 1.24
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.24"
-
-      - name: Edge verifier test and static build
-        working-directory: edge-proxy/ed25519_verifier
+      - name: Verify Gateway process boot & online backup CLI
         run: |
-          go test -race -v ./...
-          CGO_ENABLED=0 go build -o ./ed25519_verifier .
+          set -euo pipefail
+          # 1. Verify compiled dist/gateway.js boots cleanly and fails fast without token
+          if DISCORD_BOT_TOKEN="" node dist/gateway.js 2>/tmp/gw.err; then
+            echo "ERROR: gateway should exit non-zero without DISCORD_BOT_TOKEN" >&2
+            exit 1
+          fi
+          grep -q "Missing DISCORD_BOT_TOKEN" /tmp/gw.err
 
-      - name: End-to-end smoke test (Go Edge Verifier -> Cinderlode Core)
-        run: bash scripts/smoke.sh
+          # 2. Run the documented README backup command against a seeded WAL database
+          TMP_DIR="$(mktemp -d)"
+          node -e "import('./dist/storage/sqlite-store.js').then(({ SqliteLedgerStore }) => { const s = SqliteLedgerStore.open('$TMP_DIR/live.db'); s.claimDailyAtomic('g1', 'u1', 'ci-seed', Date.now()); s.close(); })"
+          DB_URL="$TMP_DIR/live.db" npm run backup
+          DB_URL="$TMP_DIR/live.db" node dist/backup.js "$TMP_DIR/manual.db"
+          rm -rf "$TMP_DIR"

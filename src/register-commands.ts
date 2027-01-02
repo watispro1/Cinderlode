@@ -1,6 +1,6 @@
 import { REST } from '@discordjs/rest';
 import { Routes } from 'discord-api-types/v10';
-import { COMMAND_DEFINITIONS } from '../src/discord/commands.js';
+import { COMMAND_DEFINITIONS } from './discord/commands.js';
 
 const appId = process.env['DISCORD_APP_ID'];
 const token = process.env['DISCORD_BOT_TOKEN'];
