@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@discordjs/rest": "^2.4.2",
-    "@watispro1/lumenkit": "^0.4.0",
+    "@watispro1/lumenkit": "^0.5.0",
     "better-sqlite3": "^13.2.0",
     "discord-api-types": "^0.37.115",
     "discord.js": "^14.29.0"
