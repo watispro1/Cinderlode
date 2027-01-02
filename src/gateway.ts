@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { createLumen, deployCommands } from '@watispro1/lumenkit';
 import { Client, Events, GatewayIntentBits } from 'discord.js';
 import { createCinderlodePlugin } from './plugins/cinderlode-plugin.js';
+import { createPanelPlugin } from './plugins/panel-plugin.js';
 import { SqliteLedgerStore } from './storage/sqlite-store.js';
 
 /**
@@ -52,6 +53,7 @@ const client = new Client({
 
 const lumen = createLumen(client);
 await lumen.register(createCinderlodePlugin({ store }));
+await lumen.register(createPanelPlugin({ store }));
 
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`cinderlode (LumenKit) logged in as ${readyClient.user.tag} (db=${dbUrl})`);

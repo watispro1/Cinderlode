@@ -1,6 +1,7 @@
 import { REST } from '@discordjs/rest';
 import { Routes } from 'discord-api-types/v10';
 import { COMMAND_DEFINITIONS } from './discord/commands.js';
+import { PANEL_COMMAND_DEFINITION } from './plugins/panel-plugin.js';
 
 const appId = process.env['DISCORD_APP_ID'];
 const token = process.env['DISCORD_BOT_TOKEN'];
@@ -17,7 +18,8 @@ const route = devGuildId
   ? Routes.applicationGuildCommands(appId, devGuildId)
   : Routes.applicationCommands(appId);
 
-await rest.put(route, { body: COMMAND_DEFINITIONS });
+const allCommands = [...COMMAND_DEFINITIONS, PANEL_COMMAND_DEFINITION];
+await rest.put(route, { body: allCommands });
 console.log(
-  `Registered ${COMMAND_DEFINITIONS.length} Cinderlode commands (${devGuildId ? `guild ${devGuildId}` : 'global'}).`,
+  `Registered ${allCommands.length} Cinderlode commands (${devGuildId ? `guild ${devGuildId}` : 'global'}).`,
 );
