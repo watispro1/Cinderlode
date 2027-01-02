@@ -1,5 +1,5 @@
 import { InteractionResponseType, MessageFlags } from 'discord-api-types/v10';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type CommandContext, dispatchCommand } from '../../src/discord/commands.js';
 import { COLORS } from '../../src/discord/embeds.js';
 import { SqliteLedgerStore, accountIds } from '../../src/storage/sqlite-store.js';
@@ -154,6 +154,29 @@ describe('Cinderlode playable-loop slash commands & idempotency', () => {
       expect(auditJson.data.embeds[0].fields[1].value).toContain('Account drift: **0.0000 BLN**');
     } finally {
       store.close();
+    }
+  });
+
+  it('logs unexpected internal errors with command, guild, and interaction context (P1 #9)', () => {
+    const store = SqliteLedgerStore.open(':memory:');
+    store.close(); // Force unexpected SqliteError on next query
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const raw = dispatchCommand(
+        makeCtx('ix-err-1', 'balance', {}, { guildId: 'g-err', userId: 'alice' }),
+        store,
+        Date.UTC(2027, 0, 1),
+        () => 0,
+      );
+      const parsed = JSON.parse(raw);
+      expect(parsed.data.embeds[0].title).toBe('Internal Error');
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      const logged = JSON.stringify(errSpy.mock.calls[0]);
+      expect(logged).toContain('balance');
+      expect(logged).toContain('g-err');
+      expect(logged).toContain('ix-err-1');
+    } finally {
+      errSpy.mockRestore();
     }
   });
 });

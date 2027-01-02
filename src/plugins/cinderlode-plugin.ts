@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   type SlashCommandBuilderLike,
   type SlashCommandDefinition,
+  cooldown,
   createCustomIdCodec,
   createServiceToken,
   defineComponent,
@@ -30,13 +31,17 @@ import type { SqliteLedgerStore } from '../storage/sqlite-store.js';
 
 export const LEDGER_STORE_SERVICE = createServiceToken<SqliteLedgerStore>('cinderlode:ledgerStore');
 
+/** Per-guild cooldown for `/audit-supply` to prevent repeated full-ledger scans. */
+export const AUDIT_SUPPLY_COOLDOWN_MS = 30_000;
+
 /**
  * Typed LumenKit customId codec for Cinderlode quick-action buttons
- * (`lk:cl-action:v1:<action>:<depth>`).
+ * (`lk:cl-action:v1:<action>:<depth>:<target>`).
  */
 export const cinderlodeButtonCodec = createCustomIdCodec('cl-action', {
   action: 'string',
   depth: 'number',
+  target: 'string',
 });
 
 export interface CinderlodePluginOptions {
@@ -48,15 +53,16 @@ export interface CinderlodePluginOptions {
 function buildActionComponents(
   commandName: string,
   depth: number,
+  targetUserId = '',
 ): ActionRowBuilder<ButtonBuilder>[] | undefined {
   if (commandName === 'mine') {
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
-        .setCustomId(cinderlodeButtonCodec.build({ action: 'mine', depth }))
+        .setCustomId(cinderlodeButtonCodec.build({ action: 'mine', depth, target: '' }))
         .setLabel(`Mine Depth ${depth} Again`)
         .setStyle(ButtonStyle.Secondary),
       new ButtonBuilder()
-        .setCustomId(cinderlodeButtonCodec.build({ action: 'inventory', depth: 0 }))
+        .setCustomId(cinderlodeButtonCodec.build({ action: 'inventory', depth: 0, target: '' }))
         .setLabel('Satchel')
         .setStyle(ButtonStyle.Secondary),
     );
@@ -65,7 +71,9 @@ function buildActionComponents(
   if (commandName === 'balance') {
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
-        .setCustomId(cinderlodeButtonCodec.build({ action: 'balance', depth: 0 }))
+        .setCustomId(
+          cinderlodeButtonCodec.build({ action: 'balance', depth: 0, target: targetUserId }),
+        )
         .setLabel('Refresh Balance')
         .setStyle(ButtonStyle.Secondary),
     );
@@ -93,7 +101,16 @@ export function createCinderlodePlugin(options: CinderlodePluginOptions) {
         toJSON: () => def,
       } as unknown as SlashCommandBuilderLike,
       ...(def.name === 'audit-supply'
-        ? { guards: [requirePermissions(PermissionFlagsBits.ManageGuild)] }
+        ? {
+            guards: [
+              requirePermissions(PermissionFlagsBits.ManageGuild),
+              cooldown({
+                durationMs: AUDIT_SUPPLY_COOLDOWN_MS,
+                scope: 'guild',
+                now: clock,
+              }),
+            ],
+          }
         : {}),
       async execute({ interaction }) {
         const depthRaw =
@@ -101,7 +118,21 @@ export function createCinderlodePlugin(options: CinderlodePluginOptions) {
             ? interaction.options.getInteger('depth')
             : null;
         const depth = typeof depthRaw === 'number' && depthRaw >= 1 && depthRaw <= 3 ? depthRaw : 1;
-        const extraComponents = buildActionComponents(def.name, depth);
+
+        let targetUserId = '';
+        if (def.name === 'balance') {
+          const userOpt =
+            typeof interaction.options?.getUser === 'function'
+              ? interaction.options.getUser('user')
+              : null;
+          const strOpt =
+            !userOpt && typeof interaction.options?.getString === 'function'
+              ? interaction.options.getString('user')
+              : null;
+          targetUserId = userOpt?.id ?? strOpt ?? '';
+        }
+
+        const extraComponents = buildActionComponents(def.name, depth, targetUserId);
         await handleGatewaySlashInteraction(
           interaction as unknown as GatewaySlashInteraction,
           store,
@@ -128,6 +159,7 @@ export function createCinderlodePlugin(options: CinderlodePluginOptions) {
 
       const opts = new Map<string, string | number | boolean>();
       let cmdName: string;
+      let targetUserId = '';
       if (params.action === 'mine') {
         cmdName = 'mine';
         opts.set('depth', params.depth >= 1 && params.depth <= 3 ? params.depth : 1);
@@ -135,6 +167,10 @@ export function createCinderlodePlugin(options: CinderlodePluginOptions) {
         cmdName = 'inventory';
       } else {
         cmdName = 'balance';
+        if (params.target.length > 0) {
+          targetUserId = params.target;
+          opts.set('user', targetUserId);
+        }
       }
 
       const interactionId =
@@ -155,9 +191,15 @@ export function createCinderlodePlugin(options: CinderlodePluginOptions) {
 
       const raw = JSON.parse(dispatchCommand(ctx, store, clock(), rng)) as APIInteractionResponse;
       const data = 'data' in raw && raw.data ? (raw.data as Record<string, unknown>) : {};
-      const embeds = Array.isArray(data['embeds']) ? (data['embeds'] as import('discord-api-types/v10').APIEmbed[]) : undefined;
+      const embeds = Array.isArray(data['embeds'])
+        ? (data['embeds'] as import('discord-api-types/v10').APIEmbed[])
+        : undefined;
       const files = collectPixelAttachments(embeds);
-      const components = buildActionComponents(cmdName, params.depth >= 1 ? params.depth : 1);
+      const components = buildActionComponents(
+        cmdName,
+        params.depth >= 1 ? params.depth : 1,
+        targetUserId,
+      );
       await interaction.reply({
         ...data,
         ...(components ? { components } : {}),

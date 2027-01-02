@@ -7,11 +7,13 @@ import {
   ApplicationCommandOptionType,
   MessageFlags,
 } from 'discord-api-types/v10';
+import { hasManageServerPerm } from '../domain/economy.js';
 import type { SqliteLedgerStore } from '../storage/sqlite-store.js';
 import {
   COMMAND_DEFINITIONS,
   type CommandContext,
   dispatchCommand,
+  formatAuditSupplyReply,
 } from './commands.js';
 import { errorReply } from './embeds.js';
 
@@ -188,8 +190,22 @@ export async function handleGatewaySlashInteraction(
 
     if (DEFERRED_COMMANDS.has(interaction.commandName)) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const rawJson = dispatchCommand(ctx, store, nowMs(), rngInt);
-      const payload = extractReplyPayload(JSON.parse(rawJson) as APIInteractionResponse);
+      let response: APIInteractionResponse;
+      if (interaction.commandName === 'audit-supply') {
+        if (!hasManageServerPerm(ctx.permissions)) {
+          response = errorReply(
+            'Permission Denied',
+            'Requires `Manage Server` permission (no Administrator needed).',
+          );
+        } else {
+          const report = await store.auditGuildAsync(ctx.guildId);
+          response = formatAuditSupplyReply(report);
+        }
+      } else {
+        const rawJson = dispatchCommand(ctx, store, nowMs(), rngInt);
+        response = JSON.parse(rawJson) as APIInteractionResponse;
+      }
+      const payload = extractReplyPayload(response);
       const files = collectPixelAttachments(payload.embeds);
       // editReply does not accept `flags` on an already-deferred ephemeral message
       const editPayload: Record<string, unknown> = {};

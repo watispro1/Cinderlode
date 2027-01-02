@@ -5,7 +5,11 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EconError } from '../../src/domain/errors.js';
 import { migrateSqlite } from '../../src/storage/migrations.js';
-import { SqliteLedgerStore, accountIds } from '../../src/storage/sqlite-store.js';
+import {
+  SqliteLedgerStore,
+  accountIds,
+  startIdempotencyPruneLoop,
+} from '../../src/storage/sqlite-store.js';
 
 const tempDirs: string[] = [];
 
@@ -422,6 +426,57 @@ describe('SqliteLedgerStore & migrations', () => {
       expect(() => store.mineAtomic('g:1', 'alice', 1, 'heat-m-8', t1 + 7, 10)).toThrowError(
         expect.objectContaining({ code: 'Overheated' }),
       );
+      store.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prunes expired idempotency cache rows via startIdempotencyPruneLoop without touching ledger (P1 #7)', async () => {
+    const store = SqliteLedgerStore.open(':memory:');
+    const t0 = Date.UTC(2027, 0, 1, 0, 0, 0);
+    const alice = store.ensureUserAccounts('g:prune', 'alice', t0);
+    store.runIdempotentCommand('k-old', 'g:prune', 'daily', t0, () => {
+      store.mintAtomic({
+        guildId: 'g:prune',
+        toAccountId: alice.shdWallet,
+        currency: 'SHD',
+        amountMinor: 10_000n,
+        reasonCode: 'daily',
+        actorUserId: 'alice',
+        idempotencyKey: 'k-old',
+        nowMs: t0,
+      });
+      return '{"ok":true}';
+    });
+
+    // Advance clock past 24h TTL
+    const future = t0 + 25 * 3_600_000;
+    const timer = startIdempotencyPruneLoop(store, 15, () => future);
+    try {
+      await new Promise((r) => setTimeout(r, 60));
+      expect(store.getCachedResponse('k-old', 'g:prune', t0)).toBeNull();
+      // Permanent ledger balance & audit remain untouched
+      expect(store.balance(alice.shdWallet)).toBe(10_000n);
+      expect(store.auditGuild('g:prune').healthy).toBe(true);
+    } finally {
+      clearInterval(timer);
+      store.close();
+    }
+  });
+
+  it('runs auditGuildAsync cleanly on file-backed SQLite databases (P1 #8)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cinderlode-async-audit-'));
+    const dbPath = path.join(tmpDir, 'ledger.db');
+    const now = Date.UTC(2027, 0, 1, 12, 0, 0);
+    try {
+      const store = SqliteLedgerStore.open(dbPath);
+      store.claimDailyAtomic('g:async', 'alice', 'daily-1', now);
+      const report = await store.auditGuildAsync('g:async');
+      expect(report.healthy).toBe(true);
+      expect(report.shd.accountBalanceDrift).toBe(0n);
+      expect(report.shd.ledgerDrift).toBe(0n);
+      expect(report.bln.accountBalanceDrift).toBe(0n);
       store.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
