@@ -24,6 +24,8 @@ export interface MineInput {
   readonly stamina: number;
   readonly heat: number;
   readonly lastUpdatedMs: number;
+  /** Independent heat cooling clock; defaults to `lastUpdatedMs` if omitted. */
+  readonly heatUpdatedMs?: number;
   readonly nowMs: number;
   /** Deterministic roll in 0..99 */
   readonly roll: number;
@@ -38,8 +40,10 @@ export interface MineOutcome {
   readonly newStamina: number;
   readonly newHeat: number;
   readonly overheatedAfter: boolean;
-  /** Updated timestamp preserving fractional stamina regeneration remainder when below MAX_STAMINA. */
+  /** Updated stamina timestamp preserving fractional regen remainder when below MAX_STAMINA. */
   readonly nextUpdatedMs: number;
+  /** Updated heat timestamp advancing independently of stamina remainder. */
+  readonly nextHeatUpdatedMs: number;
 }
 
 export function effectiveStamina(stamina: number, lastUpdatedMs: number, nowMs: number): number {
@@ -86,16 +90,17 @@ function selectOre(depth: number, roll: number): { code: OreCode; label: string;
 }
 
 /**
- * Pure mining transition: applies stamina regen & heat cooling, enforces overheat (>90%)
- * and stamina cost, preserves fractional stamina regen progress, and deterministically computes ore + Shard yield.
+ * Pure mining transition: applies stamina regen & heat cooling on independent clocks,
+ * enforces overheat (>90%) and stamina cost, and deterministically computes ore + Shard yield.
  */
 export function computeMine(input: MineInput): MineOutcome {
   const cfg = DEPTH_TABLE[input.depth];
   if (!cfg) {
     throw new EconError('InvalidInput', 'Mine depth must be 1, 2, or 3.');
   }
+  const heatClock = input.heatUpdatedMs ?? input.lastUpdatedMs;
   const curStamina = effectiveStamina(input.stamina, input.lastUpdatedMs, input.nowMs);
-  const curHeat = effectiveHeat(input.heat, input.lastUpdatedMs, input.nowMs);
+  const curHeat = effectiveHeat(input.heat, heatClock, input.nowMs);
 
   if (curHeat > OVERHEAT_THRESHOLD) {
     throw new EconError(
@@ -114,9 +119,13 @@ export function computeMine(input: MineInput): MineOutcome {
   const newStamina = curStamina - cfg.staminaCost;
   const newHeat = Math.min(MAX_HEAT, curHeat + cfg.heatGain);
 
-  const elapsed = Math.max(0, input.nowMs - input.lastUpdatedMs);
+  const staminaElapsed = Math.max(0, input.nowMs - input.lastUpdatedMs);
   const nextUpdatedMs =
-    curStamina >= MAX_STAMINA ? input.nowMs : input.nowMs - (elapsed % STAMINA_REGEN_MS);
+    curStamina >= MAX_STAMINA ? input.nowMs : input.nowMs - (staminaElapsed % STAMINA_REGEN_MS);
+
+  const heatElapsed = Math.max(0, input.nowMs - heatClock);
+  const nextHeatUpdatedMs =
+    curHeat <= 0 ? input.nowMs : input.nowMs - (heatElapsed % 60_000);
 
   return {
     depth: input.depth,
@@ -128,5 +137,6 @@ export function computeMine(input: MineInput): MineOutcome {
     newHeat,
     overheatedAfter: newHeat > OVERHEAT_THRESHOLD,
     nextUpdatedMs,
+    nextHeatUpdatedMs,
   };
 }
