@@ -18,6 +18,7 @@ import { NPCS, isNpcId, listNpcs, pickNpcQuote } from '../domain/npcs.js';
 import { isOreCode } from '../domain/smelting.js';
 import {
   type CurrencyAuditReport,
+  type GuildAuditReport,
   type SqliteLedgerStore,
 } from '../storage/sqlite-store.js';
 import { COLORS, embedReply, errorReply } from './embeds.js';
@@ -537,34 +538,37 @@ function executeCommand(
       if (!hasManageServerPerm(ctx.permissions)) {
         return errorReply('Permission Denied', 'Requires `Manage Server` permission (no Administrator needed).');
       }
-      const report = store.auditGuild(ctx.guildId);
-      const fmtCurrency = (c: CurrencyAuditReport): string =>
-        [
-          `Account drift: **${formatMinor(c.currency, c.accountBalanceDrift)}**`,
-          `Ledger drift: **${formatMinor(c.currency, c.ledgerDrift)}**`,
-          `Unbalanced txs: **${c.unbalancedTransactions}**`,
-          `Acct/ledger mismatches: **${c.accountLedgerMismatches}**`,
-          `Negative non-mint: **${c.negativeNonMintAccounts}**`,
-          `Invalid refs: **${c.invalidLedgerReferences}**`,
-        ].join('\n');
-
-      return embedReply({
-        ephemeral: true,
-        color: report.healthy ? COLORS.copper : COLORS.oxblood,
-        title: report.healthy ? 'Supply Audit — Conserved' : 'Supply Audit — DRIFT DETECTED',
-        description: report.healthy
-          ? 'All account balances, ledger entries, per-transaction sums, and references reconciled cleanly.'
-          : 'One or more conservation or reconciliation checks failed. Inspect the fields below.',
-        fields: [
-          { name: 'Shards (SHD)', value: fmtCurrency(report.shd), inline: true },
-          { name: 'Bullion (BLN)', value: fmtCurrency(report.bln), inline: true },
-        ],
-      });
+      return formatAuditSupplyReply(store.auditGuild(ctx.guildId));
     }
 
     default:
       return errorReply('Unknown Command', `Command \`/${ctx.commandName}\` is not implemented yet.`);
   }
+}
+
+export function formatAuditSupplyReply(report: GuildAuditReport): APIInteractionResponse {
+  const fmtCurrency = (c: CurrencyAuditReport): string =>
+    [
+      `Account drift: **${formatMinor(c.currency, c.accountBalanceDrift)}**`,
+      `Ledger drift: **${formatMinor(c.currency, c.ledgerDrift)}**`,
+      `Unbalanced txs: **${c.unbalancedTransactions}**`,
+      `Acct/ledger mismatches: **${c.accountLedgerMismatches}**`,
+      `Negative non-mint: **${c.negativeNonMintAccounts}**`,
+      `Invalid refs: **${c.invalidLedgerReferences}**`,
+    ].join('\n');
+
+  return embedReply({
+    ephemeral: true,
+    color: report.healthy ? COLORS.copper : COLORS.oxblood,
+    title: report.healthy ? 'Supply Audit — Conserved' : 'Supply Audit — DRIFT DETECTED',
+    description: report.healthy
+      ? 'All account balances, ledger entries, per-transaction sums, and references reconciled cleanly.'
+      : 'One or more conservation or reconciliation checks failed. Inspect the fields below.',
+    fields: [
+      { name: 'Shards (SHD)', value: fmtCurrency(report.shd), inline: true },
+      { name: 'Bullion (BLN)', value: fmtCurrency(report.bln), inline: true },
+    ],
+  });
 }
 
 export function dispatchCommand(
@@ -585,6 +589,14 @@ export function dispatchCommand(
     }
     return JSON.stringify(executeCommand(ctx, store, nowMs, rngInt));
   } catch (err) {
+    if (!(err instanceof EconError) && !(err instanceof StoreError)) {
+      console.error('cinderlode internal command error:', {
+        commandName: ctx.commandName,
+        guildId: ctx.guildId,
+        interactionId: ctx.interactionId,
+        err,
+      });
+    }
     return JSON.stringify(formatError(err));
   }
 }

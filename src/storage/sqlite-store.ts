@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { type Currency, type FeeSplit, splitFee } from '../domain/currency.js';
 import {
@@ -30,7 +32,15 @@ import {
   type SmeltOutcome,
   computeSmelt,
 } from '../domain/smelting.js';
+import {
+  type CurrencyAuditReport,
+  type GuildAuditReport,
+  runCurrencyAuditOnDb,
+  runGuildAuditOnDb,
+} from './audit-core.js';
 import { migrateSqlite } from './migrations.js';
+
+export type { CurrencyAuditReport, GuildAuditReport } from './audit-core.js';
 
 export interface UserAccountIds {
   readonly shdMint: string;
@@ -88,24 +98,6 @@ export interface TransferParams {
   readonly actorUserId: string | null;
   readonly idempotencyKey: string;
   readonly nowMs: number;
-}
-
-export interface CurrencyAuditReport {
-  readonly currency: Currency;
-  readonly accountBalanceDrift: bigint;
-  readonly ledgerDrift: bigint;
-  readonly unbalancedTransactions: number;
-  readonly accountLedgerMismatches: number;
-  readonly negativeNonMintAccounts: number;
-  readonly invalidLedgerReferences: number;
-  readonly healthy: boolean;
-}
-
-export interface GuildAuditReport {
-  readonly guildId: string;
-  readonly shd: CurrencyAuditReport;
-  readonly bln: CurrencyAuditReport;
-  readonly healthy: boolean;
 }
 
 export interface MintParams {
@@ -404,109 +396,49 @@ export class SqliteLedgerStore {
    * inside a single consistent SQLite read snapshot.
    */
   public auditCurrency(guildId: string, currency: Currency): CurrencyAuditReport {
-    const run = this.db.transaction((): CurrencyAuditReport => {
-      let accountBalanceDrift = 0n;
-      let negativeNonMintAccounts = 0;
-      const accountBalances = new Map<string, bigint>();
-
-      const acctStmt = this.db.prepare(
-        `SELECT account_id, account_kind, balance_minor
-         FROM accounts
-         WHERE guild_id = ? AND currency_code = ?`,
-      );
-      for (const row of acctStmt.iterate(guildId, currency) as IterableIterator<{
-        account_id: string;
-        account_kind: AccountKind;
-        balance_minor: bigint;
-      }>) {
-        accountBalanceDrift += row.balance_minor;
-        accountBalances.set(row.account_id, row.balance_minor);
-        if (!allowsNegativeBalance(row.account_kind) && row.balance_minor < 0n) {
-          negativeNonMintAccounts += 1;
-        }
-      }
-
-      let ledgerDrift = 0n;
-      let invalidLedgerReferences = 0;
-      const txSums = new Map<string, bigint>();
-      const ledgerByAccount = new Map<string, bigint>();
-
-      const ledgerStmt = this.db.prepare(
-        `SELECT le.tx_id, le.account_id, le.amount_minor,
-                a.guild_id AS acct_guild_id, a.currency_code AS acct_currency
-         FROM ledger_entries le
-         LEFT JOIN accounts a ON a.account_id = le.account_id
-         WHERE le.guild_id = ? AND le.currency_code = ?`,
-      );
-      for (const row of ledgerStmt.iterate(guildId, currency) as IterableIterator<{
-        tx_id: string;
-        account_id: string;
-        amount_minor: bigint;
-        acct_guild_id: string | null;
-        acct_currency: string | null;
-      }>) {
-        ledgerDrift += row.amount_minor;
-        txSums.set(row.tx_id, (txSums.get(row.tx_id) ?? 0n) + row.amount_minor);
-        ledgerByAccount.set(
-          row.account_id,
-          (ledgerByAccount.get(row.account_id) ?? 0n) + row.amount_minor,
-        );
-        if (row.acct_guild_id !== guildId || row.acct_currency !== currency) {
-          invalidLedgerReferences += 1;
-        }
-      }
-
-      let unbalancedTransactions = 0;
-      for (const sum of txSums.values()) {
-        if (sum !== 0n) {
-          unbalancedTransactions += 1;
-        }
-      }
-
-      let accountLedgerMismatches = 0;
-      const checkedAccounts = new Set<string>([
-        ...accountBalances.keys(),
-        ...ledgerByAccount.keys(),
-      ]);
-      for (const acctId of checkedAccounts) {
-        const currentBal = accountBalances.get(acctId) ?? 0n;
-        const ledgerSum = ledgerByAccount.get(acctId) ?? 0n;
-        if (currentBal !== ledgerSum) {
-          accountLedgerMismatches += 1;
-        }
-      }
-
-      const healthy =
-        accountBalanceDrift === 0n &&
-        ledgerDrift === 0n &&
-        unbalancedTransactions === 0 &&
-        accountLedgerMismatches === 0 &&
-        negativeNonMintAccounts === 0 &&
-        invalidLedgerReferences === 0;
-
-      return {
-        currency,
-        accountBalanceDrift,
-        ledgerDrift,
-        unbalancedTransactions,
-        accountLedgerMismatches,
-        negativeNonMintAccounts,
-        invalidLedgerReferences,
-        healthy,
-      };
-    });
-    return run();
+    return runCurrencyAuditOnDb(this.db, guildId, currency);
   }
 
   public auditGuild(guildId: string): GuildAuditReport {
-    const shd = this.auditCurrency(guildId, 'SHD');
-    const bln = this.auditCurrency(guildId, 'BLN');
-    return {
-      guildId,
-      shd,
-      bln,
-      healthy: shd.healthy && bln.healthy,
-    };
+    return runGuildAuditOnDb(this.db, guildId);
+  }
+
+  /**
+   * Runs a full guild supply audit off the main event loop in a read-only SQLite
+   * worker thread when backed by a file database with a compiled `audit-worker.js`.
+   * Falls back to inline execution for `:memory:` databases or non-built TS runs.
+   */
+  public auditGuildAsync(guildId: string): Promise<GuildAuditReport> {
+    if (this.dbPath !== null) {
+      const workerUrl = new URL('./audit-worker.js', import.meta.url);
+      const workerFile = fileURLToPath(workerUrl);
+      if (fs.existsSync(workerFile)) {
+        const dbPath = this.dbPath;
+        return new Promise<GuildAuditReport>((resolve, reject) => {
+          const worker = new Worker(workerUrl, {
+            workerData: { dbPath, guildId },
+          });
+          let settled = false;
+          worker.once('message', (report: GuildAuditReport) => {
+            settled = true;
+            resolve(report);
+          });
+          worker.once('error', (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+          worker.once('exit', (code) => {
+            if (!settled) {
+              settled = true;
+              reject(new Error(`audit-worker exited unexpectedly with code ${code}`));
+            }
+          });
+        });
+      }
+    }
+    return Promise.resolve(this.auditGuild(guildId));
   }
 
   private hasLedgerIdempotency(idempotencyKey: string, guildId: string): boolean {
@@ -1211,4 +1143,31 @@ export class SqliteLedgerStore {
       newWallet: this.balance(ids.shdWallet),
     };
   }
+}
+
+export const DEFAULT_IDEMPOTENCY_PRUNE_INTERVAL_MS = 3_600_000;
+
+/**
+ * Starts a background interval that prunes expired `idempotency_keys` response cache
+ * rows without ever touching permanent `ledger_entries` history.
+ * The timer is `.unref()`'d so it never keeps Node alive during graceful shutdown.
+ */
+export function startIdempotencyPruneLoop(
+  store: SqliteLedgerStore,
+  intervalMs: number = DEFAULT_IDEMPOTENCY_PRUNE_INTERVAL_MS,
+  nowMs: () => number = Date.now,
+  batchSize = 500,
+): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    try {
+      const pruned = store.pruneExpiredIdempotencyKeys(nowMs(), batchSize);
+      if (pruned > 0) {
+        console.log(`cinderlode pruned ${pruned} expired idempotency cache rows`);
+      }
+    } catch (err) {
+      console.error('cinderlode idempotency prune failed:', err);
+    }
+  }, intervalMs);
+  timer.unref();
+  return timer;
 }

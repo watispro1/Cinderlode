@@ -97,7 +97,7 @@ describe('Cinderlode @watispro1/lumenkit plugin', () => {
 
       // Clicking "Mine Depth 1 Again" button executes mining through LumenKit defineComponent
       const mineBtn = createMockButtonInteraction(
-        cinderlodeButtonCodec.build({ action: 'mine', depth: 1 }),
+        cinderlodeButtonCodec.build({ action: 'mine', depth: 1, target: '' }),
         { guildId: 'guild-1', userId: 'alice' },
       );
       await lumen.handleInteraction(mineBtn.interaction);
@@ -162,6 +162,41 @@ describe('Cinderlode @watispro1/lumenkit plugin', () => {
       };
       expect(editPayload.embeds?.[0]?.color).toBe(COLORS.copper);
       expect(editPayload.embeds?.[0]?.title).toBe('Supply Audit — Conserved');
+
+      // 10. P1 #6: Refresh Balance button on `/balance user:bob` must refresh Bob's balance, not Alice's
+      const balBob = createMockSlashInteraction('balance', {
+        guildId: 'guild-1',
+        userId: 'alice',
+        optionValues: { user: 'bob' },
+      });
+      await lumen.handleInteraction(balBob.interaction);
+      const balBobPayload = balBob.replies[0]?.payload as {
+        components?: Array<{ toJSON(): { components: Array<{ custom_id: string }> } }>;
+      };
+      const refreshCustomId = balBobPayload.components?.[0]?.toJSON().components[0]?.custom_id;
+      expect(refreshCustomId).toBeTruthy();
+
+      const refreshBtn = createMockButtonInteraction(refreshCustomId!, {
+        guildId: 'guild-1',
+        userId: 'alice',
+      });
+      await lumen.handleInteraction(refreshBtn.interaction);
+      const refreshPayload = refreshBtn.replies[0]?.payload as {
+        embeds?: Array<{ title?: string; fields?: Array<{ name: string; value: string }> }>;
+        flags?: number;
+      };
+      expect(refreshPayload.embeds?.[0]?.title).toBe('Ledger Balance — <@bob>');
+      expect(refreshPayload.embeds?.[0]?.fields?.[0]?.value).toBe('9.90 SHD');
+      expect(refreshPayload.flags).toBeUndefined(); // public reply matching `/balance user:bob`
+
+      // 11. P1 #8: /audit-supply enforces a per-guild cooldown so repeated calls cannot spam CPU
+      const auditSpam = createMockSlashInteraction('audit-supply', {
+        guildId: 'guild-1',
+        userId: 'admin',
+        memberPermissions: PermissionFlagsBits.ManageGuild,
+      });
+      await lumen.handleInteraction(auditSpam.interaction);
+      expect(auditSpam.replies.some((r) => r.method === 'deferReply')).toBe(false);
 
       await lumen.detach();
     } finally {

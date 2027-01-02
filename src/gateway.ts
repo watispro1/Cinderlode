@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { createLumen, deployCommands } from '@watispro1/lumenkit';
 import { Client, Events, GatewayIntentBits } from 'discord.js';
 import { createCinderlodePlugin } from './plugins/cinderlode-plugin.js';
-import { SqliteLedgerStore } from './storage/sqlite-store.js';
+import { SqliteLedgerStore, startIdempotencyPruneLoop } from './storage/sqlite-store.js';
 
 /**
  * Loads key=value pairs from `.env` if present without overriding existing process.env vars.
@@ -44,6 +44,7 @@ const devGuildId = process.env['DISCORD_DEV_GUILD_ID']?.trim() || undefined;
 const autoRegister = process.env['AUTO_REGISTER_COMMANDS'] !== 'false';
 
 const store = SqliteLedgerStore.open(dbUrl);
+const pruneTimer = startIdempotencyPruneLoop(store);
 
 // Least-privilege Gateway posture: Guilds intent only (zero privileged intents, zero Administrator).
 const client = new Client({
@@ -78,6 +79,7 @@ let shuttingDown = false;
 function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(pruneTimer);
   console.log(`cinderlode (LumenKit) received ${signal}, shutting down...`);
   void lumen
     .detach()
@@ -95,6 +97,7 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 
 void client.login(token).catch((err: unknown) => {
   console.error('cinderlode gateway login failed:', err);
+  clearInterval(pruneTimer);
   store.close();
   process.exit(1);
 });

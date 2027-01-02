@@ -146,4 +146,65 @@ describe('property-based conservation invariants (10,000 trials)', () => {
       store.close();
     }
   }, 30_000);
+
+  it('conserves SHD and BLN supply across randomized mining, smelting, and vault upgrades', () => {
+    const store = SqliteLedgerStore.open(':memory:');
+    let now = Date.UTC(2027, 0, 1, 12, 0, 0);
+    const ores = ['ore_copper', 'ore_silver', 'ore_gold', 'ore_bullion'] as const;
+    let seq = 0;
+
+    try {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 0, max: 3 }), // op: 0=mine, 1=smelt, 2=upgradeVault, 3=advanceTime
+          fc.integer({ min: 1, max: 3 }), // depth
+          fc.integer({ min: 0, max: 99 }), // roll
+          fc.integer({ min: 0, max: 3 }), // oreIdx
+          (op, depth, roll, oreIdx) => {
+            seq += 1;
+            const idem = `prop-loop-${seq}`;
+            try {
+              if (op === 0) {
+                store.mineAtomic('g:loop', 'alice', depth as 1 | 2 | 3, idem, now, roll);
+              } else if (op === 1) {
+                store.smeltAtomic('g:loop', 'alice', ores[oreIdx]!, 'all', idem, now);
+              } else if (op === 2) {
+                store.upgradeVaultAtomic('g:loop', 'alice', idem, now);
+              } else {
+                now += 15 * 60_000; // +15m regen/cooling
+              }
+            } catch (err) {
+              if (
+                !(err instanceof EconError) ||
+                ![
+                  'InsufficientStamina',
+                  'Overheated',
+                  'InsufficientOre',
+                  'InsufficientFunds',
+                  'MaxVaultTier',
+                ].includes(err.code)
+              ) {
+                throw err;
+              }
+            }
+            return true;
+          },
+        ),
+        { numRuns: 1_500, seed: 2027 },
+      );
+
+      const report = store.auditGuild('g:loop');
+      expect(report.healthy).toBe(true);
+      expect(report.shd.accountBalanceDrift).toBe(0n);
+      expect(report.shd.ledgerDrift).toBe(0n);
+      expect(report.shd.unbalancedTransactions).toBe(0);
+      expect(report.shd.accountLedgerMismatches).toBe(0);
+      expect(report.bln.accountBalanceDrift).toBe(0n);
+      expect(report.bln.ledgerDrift).toBe(0n);
+      expect(report.bln.unbalancedTransactions).toBe(0);
+      expect(report.bln.accountLedgerMismatches).toBe(0);
+    } finally {
+      store.close();
+    }
+  }, 30_000);
 });
