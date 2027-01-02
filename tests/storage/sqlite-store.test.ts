@@ -392,4 +392,39 @@ describe('SqliteLedgerStore & migrations', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('refuses to backup over the live database path and enforces independent heat_updated_ms across mineAtomic + getUserSnapshot', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cinderlode-bak-safety-'));
+    const dbPath = path.join(tmpDir, 'live.db');
+    const t0 = Date.UTC(2027, 0, 2, 12, 0, 0);
+    try {
+      const store = SqliteLedgerStore.open(dbPath);
+      expect(() => store.backupTo(dbPath)).toThrowError(/live database path/i);
+      expect(fs.existsSync(dbPath)).toBe(true);
+
+      // Reproduce review bug end-to-end against SQLite: 1 swing, wait 5m59s, spam swings
+      const s1 = store.mineAtomic('g:1', 'alice', 1, 'heat-m-0', t0, 10);
+      expect(s1.newHeat).toBe(15);
+
+      const t1 = t0 + 359_000;
+      const heats: number[] = [];
+      for (let i = 0; i < 7; i++) {
+        const res = store.mineAtomic('g:1', 'alice', 1, `heat-m-${i + 1}`, t1 + i, 10);
+        heats.push(res.newHeat);
+      }
+      expect(heats).toEqual([15, 30, 45, 60, 75, 90, 100]);
+
+      // Snapshot at t1 + 7ms reflects 100% heat while stamina kept its remainder
+      const snap = store.getUserSnapshot('g:1', 'alice', t1 + 7);
+      expect(snap.heat).toBe(100);
+
+      // Next swing must throw Overheated
+      expect(() => store.mineAtomic('g:1', 'alice', 1, 'heat-m-8', t1 + 7, 10)).toThrowError(
+        expect.objectContaining({ code: 'Overheated' }),
+      );
+      store.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

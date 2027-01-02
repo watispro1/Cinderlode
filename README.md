@@ -118,13 +118,16 @@ curl -fsS "https://${CINDERLODE_DOMAIN}/healthz"
 
 ## Online SQLite WAL Backups
 
-Never copy a live `.db` file directly while WAL mode is active. Take consistent online snapshots with `VACUUM INTO`:
+Never copy a live `.db` file directly while WAL mode is active. Use the built-in online backup command, which writes a consistent snapshot via parameterised `VACUUM INTO ?` to a temporary file, atomically renames it into place, and verifies `PRAGMA integrity_check`:
 
 ```bash
-docker compose exec core node -e "
-  const Database = require('better-sqlite3');
-  const db = new Database('/data/cinderlode.db', { readonly: true });
-  db.exec(\"VACUUM INTO '/data/backup-' + new Date().toISOString().slice(0,10) + '.db'\");
-  db.close();
-"
+DB_URL=./data/cinderlode.db npm run backup
 ```
+
+You can also pass an explicit destination path:
+
+```bash
+DB_URL=./data/cinderlode.db node dist/backup.js ./data/backups/manual.db
+```
+
+Copy the resulting `.db` snapshot **off-host** (for example to object storage or another machine) and periodically test restoring it by opening it with `DB_URL=<snapshot> npm test` or `PRAGMA integrity_check`.

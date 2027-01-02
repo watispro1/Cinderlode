@@ -95,4 +95,58 @@ describe('mining domain mechanics', () => {
     });
     expect(second.newStamina).toBe(61); // 70 + 1 - 10
   });
+
+  it('still overheats when spamming swings after waiting 5m59s (heat clock independent of stamina remainder)', () => {
+    const t0 = 1_000_000;
+    // Swing 1 at t0
+    const s1 = computeMine({
+      depth: 1,
+      stamina: 100,
+      heat: 0,
+      lastUpdatedMs: t0,
+      nowMs: t0,
+      roll: 10,
+    });
+    expect(s1.newHeat).toBe(15);
+
+    // Wait 5m59s (359,000 ms) — stamina did not tick yet, heat cooled back to 0
+    const t1 = t0 + 359_000;
+    let stamina = s1.newStamina;
+    let heat = s1.newHeat;
+    let staminaTs = s1.nextUpdatedMs;
+    let heatTs = s1.nextHeatUpdatedMs;
+
+    const heats: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      const res = computeMine({
+        depth: 1,
+        stamina,
+        heat,
+        lastUpdatedMs: staminaTs,
+        heatUpdatedMs: heatTs,
+        nowMs: t1 + i,
+        roll: 10,
+      });
+      heats.push(res.newHeat);
+      stamina = res.newStamina;
+      heat = res.newHeat;
+      staminaTs = res.nextUpdatedMs;
+      heatTs = res.nextHeatUpdatedMs;
+    }
+    // Must climb 15 -> 30 -> 45 -> 60 -> 75 -> 90 -> 100, NOT stay stuck at 15!
+    expect(heats).toEqual([15, 30, 45, 60, 75, 90, 100]);
+
+    // 8th swing 1 ms later must be blocked by Overheated
+    expect(() =>
+      computeMine({
+        depth: 1,
+        stamina,
+        heat,
+        lastUpdatedMs: staminaTs,
+        heatUpdatedMs: heatTs,
+        nowMs: t1 + 7,
+        roll: 10,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'Overheated' }));
+  });
 });

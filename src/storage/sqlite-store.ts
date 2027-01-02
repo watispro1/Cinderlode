@@ -146,6 +146,7 @@ interface ProgressionRow {
   vein_stamina: bigint;
   pickaxe_heat: bigint;
   stamina_updated_ms: bigint;
+  heat_updated_ms: bigint | null;
   vault_tier: bigint;
 }
 
@@ -160,19 +161,22 @@ function assertFitsI64(v: bigint): void {
 
 export class SqliteLedgerStore {
   private readonly db: Database.Database;
+  private readonly dbPath: string | null;
 
-  private constructor(db: Database.Database) {
+  private constructor(db: Database.Database, dbPath: string | null) {
     this.db = db;
+    this.dbPath = dbPath;
   }
 
   public static open(dbPath: string): SqliteLedgerStore {
-    if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const resolved = dbPath === ':memory:' ? null : path.resolve(dbPath);
+    if (resolved !== null) {
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
     }
     const db = new Database(dbPath);
     migrateSqlite(db);
     db.defaultSafeIntegers(true);
-    return new SqliteLedgerStore(db);
+    return new SqliteLedgerStore(db, resolved);
   }
 
   public close(): void {
@@ -271,7 +275,9 @@ export class SqliteLedgerStore {
     const ids = this.ensureUserAccounts(guildId, userId, nowMs);
     const prog = this.getProgressionRow(guildId, userId, nowMs);
     const vaultTier = Number(prog.vault_tier);
-    const lastUpdated = Number(prog.stamina_updated_ms);
+    const staminaUpdated = Number(prog.stamina_updated_ms);
+    const heatUpdated =
+      prog.heat_updated_ms === null ? staminaUpdated : Number(prog.heat_updated_ms);
     return {
       shdWallet: this.balance(ids.shdWallet),
       shdBank: this.balance(ids.shdBank),
@@ -280,8 +286,8 @@ export class SqliteLedgerStore {
       blnEscrow: this.balance(ids.blnEscrow),
       vaultTier,
       vaultCap: vaultCapacity(vaultTier),
-      stamina: effectiveStamina(Number(prog.vein_stamina), lastUpdated, nowMs),
-      heat: effectiveHeat(Number(prog.pickaxe_heat), lastUpdated, nowMs),
+      stamina: effectiveStamina(Number(prog.vein_stamina), staminaUpdated, nowMs),
+      heat: effectiveHeat(Number(prog.pickaxe_heat), heatUpdated, nowMs),
       dailyStreak: Number(prog.daily_streak),
       inventory: this.getInventory(guildId, userId),
     };
@@ -308,16 +314,26 @@ export class SqliteLedgerStore {
   }
 
   /**
-   * Takes a consistent online SQLite snapshot using `VACUUM INTO` (safe while WAL mode is active).
+   * Takes a consistent online SQLite snapshot using parameterised `VACUUM INTO ?`
+   * into a temporary file, then atomically renames it into place.
+   * Refuses to target the live database path so an active DB can never be unlinked.
    */
   public backupTo(destPath: string): void {
     const resolved = path.resolve(destPath);
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    if (fs.existsSync(resolved)) {
-      fs.unlinkSync(resolved);
+    if (this.dbPath !== null && resolved === this.dbPath) {
+      throw new StoreError('DbError', 'Backup destination cannot be the live database path.');
     }
-    const escaped = resolved.replace(/'/g, "''");
-    this.db.exec(`VACUUM INTO '${escaped}'`);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      this.db.prepare('VACUUM INTO ?').run(tmpPath);
+      fs.renameSync(tmpPath, resolved);
+    } catch (err) {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+      throw err;
+    }
   }
 
   public getCachedResponse(idempotencyKey: string, guildId: string, nowMs: number): string | null {
@@ -534,7 +550,7 @@ export class SqliteLedgerStore {
   private getProgressionRow(guildId: string, userId: string, nowMs: number): ProgressionRow {
     const row = this.db
       .prepare(
-        `SELECT daily_streak, last_daily_day_utc, last_daily_at_ms, vein_stamina, pickaxe_heat, stamina_updated_ms, vault_tier
+        `SELECT daily_streak, last_daily_day_utc, last_daily_at_ms, vein_stamina, pickaxe_heat, stamina_updated_ms, heat_updated_ms, vault_tier
          FROM jobs_and_streaks WHERE guild_id = ? AND user_id = ?`,
       )
       .get(guildId, userId) as ProgressionRow | undefined;
@@ -543,9 +559,9 @@ export class SqliteLedgerStore {
     }
     this.db
       .prepare(
-        'INSERT INTO jobs_and_streaks (guild_id, user_id, stamina_updated_ms) VALUES (?, ?, ?)',
+        'INSERT INTO jobs_and_streaks (guild_id, user_id, stamina_updated_ms, heat_updated_ms) VALUES (?, ?, ?, ?)',
       )
-      .run(guildId, userId, BigInt(nowMs));
+      .run(guildId, userId, BigInt(nowMs), BigInt(nowMs));
     return {
       daily_streak: 0n,
       last_daily_day_utc: null,
@@ -553,6 +569,7 @@ export class SqliteLedgerStore {
       vein_stamina: BigInt(MAX_STAMINA),
       pickaxe_heat: 0n,
       stamina_updated_ms: BigInt(nowMs),
+      heat_updated_ms: BigInt(nowMs),
       vault_tier: 1n,
     };
   }
@@ -947,11 +964,15 @@ export class SqliteLedgerStore {
     let outcome!: MineOutcome;
     const run = this.db.transaction(() => {
       const prog = this.getProgressionRow(guildId, userId, nowMs);
+      const staminaClock = Number(prog.stamina_updated_ms);
+      const heatClock =
+        prog.heat_updated_ms === null ? staminaClock : Number(prog.heat_updated_ms);
       outcome = computeMine({
         depth,
         stamina: Number(prog.vein_stamina),
         heat: Number(prog.pickaxe_heat),
-        lastUpdatedMs: Number(prog.stamina_updated_ms),
+        lastUpdatedMs: staminaClock,
+        heatUpdatedMs: heatClock,
         nowMs,
         roll,
       });
@@ -970,13 +991,14 @@ export class SqliteLedgerStore {
         this.db
           .prepare(
             `UPDATE jobs_and_streaks
-             SET vein_stamina = ?, pickaxe_heat = ?, stamina_updated_ms = ?
+             SET vein_stamina = ?, pickaxe_heat = ?, stamina_updated_ms = ?, heat_updated_ms = ?
              WHERE guild_id = ? AND user_id = ?`,
           )
           .run(
             BigInt(outcome.newStamina),
             BigInt(outcome.newHeat),
             BigInt(outcome.nextUpdatedMs),
+            BigInt(outcome.nextHeatUpdatedMs),
             guildId,
             userId,
           );

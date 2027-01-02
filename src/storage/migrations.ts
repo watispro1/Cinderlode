@@ -151,6 +151,11 @@ BEGIN
 END;
 `;
 
+const MIGRATION_4_SQL = `
+ALTER TABLE jobs_and_streaks ADD COLUMN heat_updated_ms BIGINT;
+UPDATE jobs_and_streaks SET heat_updated_ms = stamina_updated_ms WHERE heat_updated_ms IS NULL;
+`;
+
 export function migrateSqlite(db: Database.Database): void {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
@@ -194,5 +199,16 @@ export function migrateSqlite(db: Database.Database): void {
       );
     });
     applyV3.immediate();
+  }
+
+  if (!hasVersion(4)) {
+    const applyV4 = db.transaction(() => {
+      db.exec(MIGRATION_4_SQL);
+      db.prepare('INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)').run(
+        4,
+        BigInt(Date.now()),
+      );
+    });
+    applyV4.immediate();
   }
 }
